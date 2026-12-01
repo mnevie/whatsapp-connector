@@ -1,0 +1,10 @@
+packages:
+  - "."
+nodeLinker: hoisted
+allowBuilds:
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+overrides:
+  "@mnevie/ingestion-protocol": "file:vendor/mnevie-ingestion-protocol-0.2.0.tgz"
+  "@mnevie/ingestion-client": "file:vendor/mnevie-ingestion-client-0.2.0.tgz"
