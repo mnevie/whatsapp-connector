@@ -1,0 +1,16 @@
+appId: com.mnevie.whatsapp-connector.smoke
+productName: MnevieWhatsAppConnectorSmoke
+asar: true
+directories:
+  output: release-smoke
+files:
+  - dist/**
+  - package.json
+extraMetadata:
+  main: dist/main.js
+mac:
+  target: dir
+  identity: null
+win:
+  target: dir
+  signAndEditExecutable: false
