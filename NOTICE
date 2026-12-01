@@ -1,0 +1,11 @@
+Mnevie WhatsApp Connector
+Copyright 2026 Mnevie
+
+This product includes software developed at Mnevie (https://mnevie.com),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product also uses and distributes the following Mnevie open-source packages
+under the Apache License, Version 2.0:
+- @mnevie/ingestion-protocol
+- @mnevie/ingestion-client
+- @mnevie/connector-kit (planned)
