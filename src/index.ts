@@ -22,3 +22,11 @@ export function validateWhatsAppBatch(payload: unknown): IngestEventsBatchReques
 }
 
 export { INGESTION_SCHEMA_VERSION };
+
+export * from "./store/signal-store.js";
+export * from "./worker/ipc-protocol.js";
+export * from "./worker/baileys-session.js";
+export * from "./worker/baileys-worker.js";
+export * from "./worker/electron-worker-host.js";
+export * from "./mapper/wa-to-ingest.js";
+export * from "./runtime/whatsapp-connector-service.js";

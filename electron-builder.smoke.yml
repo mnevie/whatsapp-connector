@@ -1,6 +1,8 @@
 appId: com.mnevie.whatsapp-connector.smoke
 productName: MnevieWhatsAppConnectorSmoke
 asar: true
+asarUnpack:
+  - "**/*.node"
 directories:
   output: release-smoke
 files:

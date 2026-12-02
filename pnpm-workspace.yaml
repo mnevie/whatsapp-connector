@@ -2,9 +2,15 @@ packages:
   - "."
 nodeLinker: hoisted
 allowBuilds:
+  "@whiskeysockets/baileys": true
+  better-sqlite3-multiple-ciphers: true
   electron: true
   electron-winstaller: false
   esbuild: true
+  protobufjs: true
+patchedDependencies:
+  "@whiskeysockets/baileys@7.0.0-rc14": patches/@whiskeysockets__baileys@7.0.0-rc14.patch
 overrides:
+  "@mnevie/connector-kit": "file:vendor/mnevie-connector-kit-0.1.0.tgz"
   "@mnevie/ingestion-protocol": "file:vendor/mnevie-ingestion-protocol-0.2.0.tgz"
   "@mnevie/ingestion-client": "file:vendor/mnevie-ingestion-client-0.2.0.tgz"
