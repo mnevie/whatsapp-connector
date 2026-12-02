@@ -15,8 +15,8 @@
     "url": "https://github.com/mnevie/whatsapp-connector.git"
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "lint:eslint": "eslint .",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "lint": "pnpm run lint:eslint && pnpm run check:boundaries",
@@ -24,6 +24,7 @@
     "test:unit": "vitest run tests",
     "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit",
     "package:smoke": "pnpm run build && electron-builder --dir --config electron-builder.smoke.yml",
+    "package:release": "pnpm run build && node scripts/package-release.mjs",
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
@@ -33,11 +34,13 @@
     "@mnevie/ingestion-protocol": "0.2.0",
     "@whiskeysockets/baileys": "7.0.0-rc14",
     "better-sqlite3-multiple-ciphers": "^13.2.0",
+    "qrcode": "^1.5.4",
     "zod": "^3.24.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.15.0",
     "@types/node": "^22.10.2",
+    "@types/qrcode": "^1.5.6",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
     "eslint": "^9.15.0",

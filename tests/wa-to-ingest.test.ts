@@ -635,4 +635,162 @@ describe("WhatsAppToIngestMapper (schemaVersion 2.0)", () => {
       },
     ]);
   });
+
+  it("handles ephemeralMessage wrapping editedMessage and protocolMessage.timestampMs in mapWAMessage and mapMessagesUpdate", () => {
+    const mapper = new WhatsAppToIngestMapper({
+      now: () => fixedNowMs,
+      syncWindow: createLiveSyncWindow(new Date(fixedNowMs - 60_000)),
+    });
+    const tsSec = Math.floor(fixedNowMs / 1000);
+    const nineHoursAgoMs = fixedNowMs - 9 * 3600 * 1000;
+
+    // 1. ephemeralMessage wrapping editedMessage.message.{conversation} emits message.edited (not message.created).
+    const ephemeralWrappedEdit = mapper.mapWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "MSG_EPHEM_EDIT_1", fromMe: false },
+      messageTimestamp: tsSec + 10,
+      message: {
+        ephemeralMessage: {
+          message: {
+            editedMessage: {
+              message: {
+                conversation: "Edited inside ephemeral wrapper",
+              },
+            },
+          },
+        },
+      },
+    } as unknown as WAMessage);
+    expect(ephemeralWrappedEdit).toHaveLength(1);
+    expect(ephemeralWrappedEdit[0]).toMatchObject({
+      kind: "message.edited",
+      targetSourceEventId: "MSG_EPHEM_EDIT_1",
+      message: { text: "Edited inside ephemeral wrapper" },
+    });
+
+    // 2. ephemeralMessage wrapping editedMessage.message.protocolMessage uses protoMsg.timestampMs + T08 backfill mode.
+    const ephemeralProtoEdit = mapper.mapWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "WRAPPER_EPHEM_2", fromMe: false },
+      messageTimestamp: tsSec,
+      message: {
+        ephemeralMessage: {
+          message: {
+            editedMessage: {
+              message: {
+                protocolMessage: {
+                  key: { remoteJid: "15551234567@s.whatsapp.net", id: "TARGET_EPHEM_2", fromMe: false },
+                  type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+                  editedMessage: { conversation: "Backfill proto edit" },
+                  timestampMs: nineHoursAgoMs,
+                },
+              },
+            },
+          },
+        },
+      },
+    } as unknown as WAMessage);
+    expect(ephemeralProtoEdit).toMatchObject([
+      {
+        sourceEventId: `wa_edit:TARGET_EPHEM_2:${new Date(nineHoursAgoMs).toISOString()}`,
+        targetSourceEventId: "TARGET_EPHEM_2",
+        kind: "message.edited",
+        occurredAt: new Date(nineHoursAgoMs).toISOString(),
+        mode: "backfill",
+        editedAt: new Date(nineHoursAgoMs).toISOString(),
+      },
+    ]);
+
+    // 3. ephemeralMessage wrapping inline protocolMessage REVOKE uses protoMsg.timestampMs.
+    const ephemeralRevoke = mapper.mapWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "WRAPPER_REV_3", fromMe: false },
+      messageTimestamp: tsSec,
+      message: {
+        ephemeralMessage: {
+          message: {
+            protocolMessage: {
+              key: { remoteJid: "15551234567@s.whatsapp.net", id: "TARGET_REV_3", fromMe: false },
+              type: proto.Message.ProtocolMessage.Type.REVOKE,
+              timestampMs: nineHoursAgoMs,
+            },
+          },
+        },
+      },
+    } as unknown as WAMessage);
+    expect(ephemeralRevoke).toMatchObject([
+      {
+        sourceEventId: "wa_del:TARGET_REV_3:for_everyone",
+        targetSourceEventId: "TARGET_REV_3",
+        kind: "message.deleted",
+        occurredAt: new Date(nineHoursAgoMs).toISOString(),
+        deletedAt: new Date(nineHoursAgoMs).toISOString(),
+        mode: "backfill",
+      },
+    ]);
+
+    // 4. mapMessagesUpdate nested protocolMessage.timestampMs inside ephemeralMessage.
+    const updateProtoEdit = mapper.mapMessagesUpdate([
+      {
+        key: { remoteJid: "15551234567@s.whatsapp.net", id: "UPD_TARGET_1", fromMe: false },
+        update: {
+          messageTimestamp: tsSec,
+          message: {
+            ephemeralMessage: {
+              message: {
+                editedMessage: {
+                  message: {
+                    protocolMessage: {
+                      key: { remoteJid: "15551234567@s.whatsapp.net", id: "UPD_TARGET_1", fromMe: false },
+                      type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+                      editedMessage: { conversation: "Updated via nested proto timestamp" },
+                      timestampMs: (tsSec + 42) * 1000,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ]);
+    expect(updateProtoEdit).toMatchObject([
+      {
+        sourceEventId: `wa_edit:UPD_TARGET_1:${new Date((tsSec + 42) * 1000).toISOString()}`,
+        targetSourceEventId: "UPD_TARGET_1",
+        kind: "message.edited",
+        occurredAt: new Date((tsSec + 42) * 1000).toISOString(),
+      },
+    ]);
+  });
+
+  it("guards opt_in without includedConversationIds, enforces local opt_in allowlist, and checks attachment opt-in", () => {
+    const serverOptInMapper = new WhatsAppToIngestMapper({
+      now: () => fixedNowMs,
+      syncWindow: createLiveSyncWindow(new Date(fixedNowMs - 60_000)),
+      policy: {
+        filterMode: "opt_in",
+        // InstallationPolicyResponse omits includedConversationIds
+        excludedConversationIds: ["120363099999999999@g.us"],
+      },
+    });
+    expect(serverOptInMapper.isConversationExcluded("15551234567@s.whatsapp.net")).toBe(false);
+    expect(serverOptInMapper.isConversationExcluded("120363099999999999@g.us")).toBe(true);
+
+    const localOptInMapper = new WhatsAppToIngestMapper({
+      now: () => fixedNowMs,
+      syncWindow: createLiveSyncWindow(new Date(fixedNowMs - 60_000)),
+      policy: {
+        filterMode: "opt_in",
+        includedConversationIds: ["15551234567@s.whatsapp.net"],
+        attachmentsEnabledConversationIds: [
+          "15551234567@s.whatsapp.net",
+          "120363099999999999@g.us",
+        ],
+        excludedConversationIds: ["120363099999999999@g.us"],
+      },
+    });
+    expect(localOptInMapper.isConversationExcluded("15551234567@s.whatsapp.net")).toBe(false);
+    expect(localOptInMapper.isConversationExcluded("15559998888@s.whatsapp.net")).toBe(true);
+    expect(localOptInMapper.isConversationAttachmentsEnabled("15551234567@s.whatsapp.net")).toBe(true);
+    expect(localOptInMapper.isConversationAttachmentsEnabled("15559998888@s.whatsapp.net")).toBe(false);
+    expect(localOptInMapper.isConversationAttachmentsEnabled("120363099999999999@g.us")).toBe(false);
+  });
 });

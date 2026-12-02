@@ -457,6 +457,77 @@ export class EncryptedSignalStore {
     return { deletedRows: tx() };
   }
 
+  /**
+   * Atomically purges unsent message.* / reaction.set events for an excluded conversation
+   * from `outbound_spool` and strips `members`/`membersAdded`/`membersRemoved`/`rosterComplete`
+   * from any unsent `conversation.upserted` row for that conversation (D13 / T09).
+   */
+  purgeExcludedConversationFromSpool(conversationExternalId: string): {
+    deletedEvents: number;
+    scrubbedConversations: number;
+  } {
+    const db = this.requireDb();
+    const targetId = jidNormalizedUser(conversationExternalId);
+    const tx = db.transaction(() => {
+      const rows = db
+        .prepare("SELECT seq, kind, payload_json FROM outbound_spool ORDER BY seq ASC")
+        .all() as Array<{ seq: number; kind: string; payload_json: string }>;
+
+      const deleteStmt = db.prepare("DELETE FROM outbound_spool WHERE seq = ?");
+      const updateStmt = db.prepare(
+        "UPDATE outbound_spool SET payload_json = ?, byte_size = ? WHERE seq = ?",
+      );
+
+      let deletedEvents = 0;
+      let scrubbedConversations = 0;
+
+      for (const row of rows) {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const conv = parsed.conversation as Record<string, unknown> | undefined;
+        const convId = typeof conv?.externalId === "string" ? jidNormalizedUser(conv.externalId) : null;
+        if (convId !== targetId) {
+          continue;
+        }
+
+        if (row.kind === "conversation.upserted") {
+          const title = typeof conv?.title === "string" && conv.title.trim() ? conv.title : undefined;
+          const scrubbed = {
+            sourceEventId: parsed.sourceEventId,
+            kind: "conversation.upserted",
+            occurredAt: parsed.occurredAt,
+            mode: parsed.mode,
+            conversation: {
+              externalId: targetId,
+              type: conv?.type,
+              ...(title ? { title } : {}),
+            },
+            excluded: true,
+          };
+          const nextJson = JSON.stringify(scrubbed);
+          updateStmt.run(nextJson, Buffer.byteLength(nextJson, "utf8"), row.seq);
+          scrubbedConversations += 1;
+        } else if (
+          row.kind === "message.created" ||
+          row.kind === "message.edited" ||
+          row.kind === "message.deleted" ||
+          row.kind === "reaction.set"
+        ) {
+          const res = deleteStmt.run(row.seq);
+          deletedEvents += res.changes;
+        }
+      }
+
+      return { deletedEvents, scrubbedConversations };
+    });
+
+    return tx();
+  }
+
   countSignalKeys(category?: keyof SignalDataTypeMap): number {
     const db = this.requireDb();
     if (category) {

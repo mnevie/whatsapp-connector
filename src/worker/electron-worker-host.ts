@@ -459,8 +459,18 @@ export class BaileysWorkerBridge {
     return true;
   }
 
-  async start(credsJson: string | null): Promise<void> {
-    await this.callRpc<void>((requestId) => ({ type: "start", requestId, credsJson }));
+  async start(
+    credsJson: string | null,
+    options?: { pairingCodeMode?: boolean },
+  ): Promise<void> {
+    await this.callRpc<void>((requestId) => ({
+      type: "start",
+      requestId,
+      credsJson,
+      ...(options?.pairingCodeMode !== undefined
+        ? { pairingCodeMode: options.pairingCodeMode }
+        : {}),
+    }));
   }
 
   async stop(revoke = false): Promise<void> {

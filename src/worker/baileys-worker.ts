@@ -235,7 +235,7 @@ export function createBaileysWorkerController(
           loadAuth: createIpcAuthLoader(msg.credsJson),
           socketFactory: deps.socketFactory,
           now: deps.now,
-          pairingCodeMode: deps.pairingCodeMode,
+          pairingCodeMode: msg.pairingCodeMode ?? deps.pairingCodeMode,
           handlers: {
             onQr: (qr) => post({ type: "qr", qr }),
             onPairingReady: () => post({ type: "pairing_ready" }),
