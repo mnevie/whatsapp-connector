@@ -109,6 +109,21 @@ describe("mnevie-whatsapp-connector M4.2/M5.1 smoke & ESLint bans", () => {
           filePath: path.join(tempDir, "src", "bad-login.ts"),
           code: `import { app } from "electron";\napp.setLoginItemSettings({ openAtLogin: true });\n`,
         },
+        {
+          name: "dynamic import('node:process') in src/platform/",
+          filePath: path.join(tempDir, "src", "platform", "bad-dyn-proc.ts"),
+          code: `export async function getP() {\n  const m = await import("node:process");\n  return m;\n}\n`,
+        },
+        {
+          name: "dynamic import('node:os')",
+          filePath: path.join(tempDir, "src", "bad-dyn-os.ts"),
+          code: `export async function getO() {\n  const m = await import("node:os");\n  return m;\n}\n`,
+        },
+        {
+          name: "dynamic import('electron')",
+          filePath: path.join(tempDir, "src", "bad-dyn-electron.ts"),
+          code: `export async function getE() {\n  const m = await import("electron");\n  return m;\n}\n`,
+        },
       ];
 
       for (const snippet of forbiddenSnippets) {

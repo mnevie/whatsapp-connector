@@ -144,4 +144,29 @@ describe("EncryptedSignalStore", () => {
     expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
     expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
   });
+
+  it("preserves injective Signal key IDs without collision between ':'/'-' and '/'/'__'", async () => {
+    const dbPath = makeTempDbPath();
+    const secretStore = createInMemorySecretStore();
+    const store = await EncryptedConnectorStore.open({ dbPath, secretStore });
+    const signalStore = await EncryptedSignalStore.open({ store, secretStore });
+
+    signalStore.setKeysJsonBatched([
+      { category: "session", id: "15550001:1", valueJson: JSON.stringify({ who: "colon" }) },
+      { category: "session", id: "15550001-1", valueJson: JSON.stringify({ who: "dash" }) },
+      { category: "app-state-sync-key", id: "foo/bar", valueJson: JSON.stringify({ keyData: "slash" }) },
+      { category: "app-state-sync-key", id: "foo__bar", valueJson: JSON.stringify({ keyData: "underscores" }) },
+    ]);
+
+    const sessions = signalStore.getKeysJson("session", ["15550001:1", "15550001-1"]);
+    expect(JSON.parse(sessions["15550001:1"]!)).toEqual({ who: "colon" });
+    expect(JSON.parse(sessions["15550001-1"]!)).toEqual({ who: "dash" });
+
+    const syncKeys = signalStore.getKeysJson("app-state-sync-key", ["foo/bar", "foo__bar"]);
+    expect(JSON.parse(syncKeys["foo/bar"]!)).toEqual({ keyData: "slash" });
+    expect(JSON.parse(syncKeys["foo__bar"]!)).toEqual({ keyData: "underscores" });
+
+    signalStore.close();
+    store.close();
+  });
 });

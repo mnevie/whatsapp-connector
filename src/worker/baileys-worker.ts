@@ -264,6 +264,7 @@ export function createBaileysWorkerController(
                 lidPnMappings: event.lidPnMappings,
                 syncType: event.syncType ?? null,
                 progress: event.progress ?? null,
+                chunkOrder: event.chunkOrder ?? null,
                 isLatest: event.isLatest,
               }),
             onHistoryStatus: (event) =>

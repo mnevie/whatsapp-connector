@@ -1,5 +1,6 @@
+import v8 from "node:v8";
 import { describe, expect, it } from "vitest";
-import { WAMessageStubType, type WAMessage } from "@whiskeysockets/baileys";
+import { proto, WAMessageStubType, type WAMessage } from "@whiskeysockets/baileys";
 import {
   INGESTION_SCHEMA_VERSION,
   INGESTION_SCOPES,
@@ -375,5 +376,263 @@ describe("WhatsAppToIngestMapper (schemaVersion 2.0)", () => {
     const res = await client.ingestEvents(validatedBatch.events);
     expect(res.receipts).toHaveLength(allEvents.length);
     expect(res.receipts.every((r) => r.status === "accepted")).toBe(true);
+  });
+
+  it("decodes structured-cloned protobufjs Long fields (messageTimestamp, D12, T08, fileLength, high!==0 senderTimestampMs, history sort)", () => {
+    const connectedAtMs = Date.parse("2026-12-01T12:00:00.000Z");
+    const connectedAtSec = Math.floor(connectedAtMs / 1000);
+    const oldHistorySec = connectedAtSec - 86_400; // 24h before connectedAt (dropped in D12 live)
+    const lateLiveSec = connectedAtSec - 8 * 3600; // 8h before connectedAt (T08 -> backfill)
+    const freshLiveSec = connectedAtSec + 10;
+    const newerLiveSec = connectedAtSec + 20;
+    const reactionMs = connectedAtMs + 15_000; // > 2^32 so high !== 0
+
+    const cloneDecoded = (msgObj: Parameters<typeof proto.WebMessageInfo.encode>[0]): WAMessage => {
+      const encoded = proto.WebMessageInfo.encode(msgObj).finish();
+      const decoded = proto.WebMessageInfo.decode(encoded);
+      return v8.deserialize(v8.serialize(decoded)) as WAMessage;
+    };
+
+    const imgWithReaction = structuredClone(
+      proto.WebMessageInfo.decode(
+        proto.WebMessageInfo.encode({
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "LONG_IMG_1", fromMe: false },
+          messageTimestamp: freshLiveSec,
+          message: {
+            imageMessage: {
+              mimetype: "image/jpeg",
+              fileLength: 42_000,
+              caption: "Photo",
+            },
+          },
+          reactions: [
+            {
+              key: { remoteJid: "15551234567@s.whatsapp.net", id: "LONG_RX_1", fromMe: true },
+              text: "❤️",
+              senderTimestampMs: reactionMs,
+            },
+          ],
+        }).finish(),
+      ),
+    ) as WAMessage;
+
+    // Verify prototype was indeed stripped by structured clone.
+    expect(typeof (imgWithReaction.messageTimestamp as unknown as { toNumber?: unknown }).toNumber).toBe("undefined");
+    expect((imgWithReaction.reactions?.[0]?.senderTimestampMs as unknown as { high: number }).high).not.toBe(0);
+
+    const mapper = new WhatsAppToIngestMapper({
+      now: () => connectedAtMs + 60_000,
+      syncWindow: createLiveSyncWindow(new Date(connectedAtMs)),
+    });
+    mapper.setOwnIdentity({ id: "15550001111@s.whatsapp.net", name: "Pat" });
+
+    // 1. Live message: occurredAt, sizeBytes, and 64-bit high!==0 reaction senderTimestampMs.
+    const mappedImg = mapper.mapWAMessage(imgWithReaction);
+    expect(mappedImg).toHaveLength(2);
+    expect(mappedImg[0]).toMatchObject({
+      kind: "reaction.set",
+      targetSourceEventId: "LONG_IMG_1",
+      occurredAt: new Date(reactionMs).toISOString(),
+      emoji: "❤️",
+      action: "add",
+    });
+    expect(mappedImg[1]).toMatchObject({
+      kind: "message.created",
+      sourceEventId: "LONG_IMG_1",
+      occurredAt: new Date(freshLiveSec * 1000).toISOString(),
+      mode: "live",
+      message: {
+        contentType: "image",
+        text: "Photo",
+        attachments: [{ kind: "image", uploaded: false, sizeBytes: 42_000 }],
+      },
+    });
+
+    // 2. T08: >6h old live structured-cloned Long message is coerced to backfill with real occurredAt.
+    const lateCloned = cloneDecoded({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "LONG_LATE", fromMe: false },
+      messageTimestamp: lateLiveSec,
+      message: { conversation: "Delayed offline message" },
+    });
+    const mappedLate = mapper.mapWAMessage(lateCloned);
+    expect(mappedLate).toHaveLength(1);
+    expect(mappedLate[0]).toMatchObject({
+      sourceEventId: "LONG_LATE",
+      occurredAt: new Date(lateLiveSec * 1000).toISOString(),
+      mode: "backfill",
+    });
+
+    // 3. D12 live-only filtering + chronological sort of structured-cloned Long history messages.
+    const histOld = cloneDecoded({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "LONG_HIST_OLD", fromMe: false },
+      messageTimestamp: oldHistorySec,
+      message: { conversation: "Old history" },
+    });
+    const histNew2 = cloneDecoded({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "LONG_HIST_2", fromMe: false },
+      messageTimestamp: newerLiveSec,
+      message: { conversation: "Second" },
+    });
+    const histNew1 = cloneDecoded({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "LONG_HIST_1", fromMe: false },
+      messageTimestamp: freshLiveSec,
+      message: { conversation: "First" },
+    });
+
+    const histEvents = mapper.mapHistorySet({
+      chats: [],
+      contacts: [],
+      messages: [histNew2, histOld, histNew1],
+    });
+    expect(histEvents.map((e) => e.sourceEventId)).toEqual(["LONG_HIST_1", "LONG_HIST_2"]);
+  });
+
+  it("disambiguates sequential chunked backfill mapHistorySet batches without 409 event_conflict", async () => {
+    let clockMs = Date.parse("2026-12-01T12:00:00.000Z");
+    const mapper = new WhatsAppToIngestMapper({
+      now: () => clockMs,
+      syncWindow: createBackfillSyncWindow(3, { now: new Date(clockMs) }),
+    });
+
+    const chunk1Ts = Math.floor(Date.parse("2026-11-30T10:00:00.000Z") / 1000);
+    const chunk2Ts = Math.floor(Date.parse("2026-11-30T11:00:00.000Z") / 1000);
+
+    const chunk1 = mapper.mapHistorySet({
+      chats: [],
+      contacts: [],
+      syncType: 3,
+      progress: 50,
+      isLatest: false,
+      messages: [
+        {
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "CHUNK1_MSG", fromMe: false },
+          messageTimestamp: chunk1Ts,
+          message: { conversation: "Chunk 1" },
+        } as unknown as WAMessage,
+      ],
+    });
+
+    clockMs += 5_000;
+    const chunk2 = mapper.mapHistorySet({
+      chats: [],
+      contacts: [],
+      syncType: 3,
+      progress: 100,
+      isLatest: true,
+      messages: [
+        {
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "CHUNK2_MSG_A", fromMe: false },
+          messageTimestamp: chunk2Ts,
+          message: { conversation: "Chunk 2a" },
+        } as unknown as WAMessage,
+        {
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "CHUNK2_MSG_B", fromMe: false },
+          messageTimestamp: chunk2Ts + 1,
+          message: { conversation: "Chunk 2b" },
+        } as unknown as WAMessage,
+      ],
+    });
+
+    const server = new InMemoryIngestionMockServer();
+    server.seedInstallation({
+      installationId: "inst_wa_chunk_1",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    const bearer = ["test", "wa", "chunk", "tok1"].join("_");
+    server.seedToken({
+      token: bearer,
+      installationId: "inst_wa_chunk_1",
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const client = createWhatsAppIngestionClient({
+      baseUrl: "https://ingest.mnevie.test/v1",
+      clientVersion: "0.1.0",
+      getAccessToken: () => bearer,
+      fetchImpl: (input, init) => server.handleRequest(new Request(input, init)),
+    });
+
+    const res1 = await client.ingestEvents(chunk1);
+    const res2 = await client.ingestEvents(chunk2);
+    expect(res1.receipts.every((r) => r.status === "accepted")).toBe(true);
+    expect(res2.receipts.every((r) => r.status === "accepted")).toBe(true);
+    expect(chunk1[0]?.sourceEventId).not.toBe(chunk2[0]?.sourceEventId);
+    expect(chunk1[chunk1.length - 1]?.sourceEventId).not.toBe(chunk2[chunk2.length - 1]?.sourceEventId);
+  });
+
+  it("maps null-body WAMessageStubType.REVOKE and nested editedMessage.message.protocolMessage in mapWAMessage", () => {
+    const mapper = new WhatsAppToIngestMapper({
+      now: () => fixedNowMs,
+      syncWindow: createLiveSyncWindow(new Date(fixedNowMs - 60_000)),
+    });
+    const tsSec = Math.floor(fixedNowMs / 1000);
+
+    const revoked = mapper.mapWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "MSG_FOLDED_REVOKE", fromMe: false },
+      messageTimestamp: tsSec,
+      message: null,
+      messageStubType: WAMessageStubType.REVOKE,
+    } as unknown as WAMessage);
+
+    expect(revoked).toEqual([
+      {
+        sourceEventId: "wa_del:MSG_FOLDED_REVOKE:for_everyone",
+        targetSourceEventId: "MSG_FOLDED_REVOKE",
+        kind: "message.deleted",
+        occurredAt: new Date(tsSec * 1000).toISOString(),
+        mode: "live",
+        conversation: { externalId: "15551234567@s.whatsapp.net", type: "direct" },
+        transport: "whatsapp",
+        deletedAt: new Date(tsSec * 1000).toISOString(),
+        deletionScope: "for_everyone",
+      },
+    ]);
+
+    const nestedEdited = mapper.mapWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "WRAPPER_MSG_ID", fromMe: false },
+      messageTimestamp: tsSec,
+      message: {
+        editedMessage: {
+          message: {
+            protocolMessage: {
+              key: { remoteJid: "15551234567@s.whatsapp.net", id: "TARGET_EDIT_ID", fromMe: false },
+              type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+              editedMessage: {
+                conversation: "Updated nested edit text",
+              },
+              timestampMs: (tsSec + 5) * 1000,
+            },
+          },
+        },
+      },
+    } as unknown as WAMessage);
+
+    expect(nestedEdited).toEqual([
+      {
+        sourceEventId: `wa_edit:TARGET_EDIT_ID:${new Date((tsSec + 5) * 1000).toISOString()}`,
+        targetSourceEventId: "TARGET_EDIT_ID",
+        kind: "message.edited",
+        occurredAt: new Date((tsSec + 5) * 1000).toISOString(),
+        mode: "live",
+        conversation: { externalId: "15551234567@s.whatsapp.net", type: "direct" },
+        editedAt: new Date((tsSec + 5) * 1000).toISOString(),
+        revision: new Date((tsSec + 5) * 1000).toISOString(),
+        message: {
+          transport: "whatsapp",
+          contentType: "text",
+          text: "Updated nested edit text",
+        },
+      },
+    ]);
   });
 });

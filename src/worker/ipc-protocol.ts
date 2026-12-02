@@ -168,6 +168,7 @@ export type WorkerToMainMessage =
       lidPnMappings?: LIDMapping[];
       syncType?: number | null;
       progress?: number | null;
+      chunkOrder?: number | null;
       isLatest?: boolean;
     }
   | {

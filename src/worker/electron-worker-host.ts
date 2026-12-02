@@ -125,6 +125,7 @@ export interface BaileysWorkerBridgeHandlers {
     lidPnMappings?: LIDMapping[];
     syncType?: number | null;
     progress?: number | null;
+    chunkOrder?: number | null;
     isLatest?: boolean;
   }) => Promise<void> | void;
   onHistoryStatus?: (event: {
@@ -222,6 +223,17 @@ export class BaileysWorkerBridge {
     this.transport.postMessage(message);
   }
 
+  private tryPost(message: MainToWorkerMessage): void {
+    if (this.disposed) {
+      return;
+    }
+    try {
+      this.post(message);
+    } catch {
+      // Bridge was disposed or transport closed while an async handler was in flight.
+    }
+  }
+
   private callRpc<T>(
     buildMessage: (requestId: string) => MainToWorkerMessage,
   ): Promise<T> {
@@ -281,16 +293,24 @@ export class BaileysWorkerBridge {
         return;
       }
       case "keys_get": {
-        void Promise.resolve(this.handlers.onKeysGet(raw.category, raw.ids))
+        let pending: Promise<Record<string, string>>;
+        try {
+          pending = Promise.resolve(this.handlers.onKeysGet(raw.category, raw.ids));
+        } catch (err) {
+          pending = Promise.reject(err);
+        }
+        void pending
           .then((valuesJsonById) => {
-            this.post({
+            if (this.disposed) return;
+            this.tryPost({
               type: "keys_get_result",
               requestId: raw.requestId,
               valuesJsonById,
             });
           })
           .catch(() => {
-            this.post({
+            if (this.disposed) return;
+            this.tryPost({
               type: "keys_get_result",
               requestId: raw.requestId,
               valuesJsonById: {},
@@ -300,15 +320,23 @@ export class BaileysWorkerBridge {
         return;
       }
       case "keys_set": {
-        void Promise.resolve(this.handlers.onKeysSet(raw.entries))
+        let pending: Promise<void>;
+        try {
+          pending = Promise.resolve(this.handlers.onKeysSet(raw.entries));
+        } catch (err) {
+          pending = Promise.reject(err);
+        }
+        void pending
           .then(() => {
-            this.post({
+            if (this.disposed) return;
+            this.tryPost({
               type: "keys_set_ack",
               requestId: raw.requestId,
             });
           })
           .catch(() => {
-            this.post({
+            if (this.disposed) return;
+            this.tryPost({
               type: "keys_set_ack",
               requestId: raw.requestId,
               errorCode: "keys_set_failed",
@@ -317,15 +345,23 @@ export class BaileysWorkerBridge {
         return;
       }
       case "creds_update": {
-        void Promise.resolve(this.handlers.onCredsUpdate(raw.credsJson))
+        let pending: Promise<void>;
+        try {
+          pending = Promise.resolve(this.handlers.onCredsUpdate(raw.credsJson));
+        } catch (err) {
+          pending = Promise.reject(err);
+        }
+        void pending
           .then(() => {
-            this.post({
+            if (this.disposed) return;
+            this.tryPost({
               type: "creds_save_ack",
               requestId: raw.requestId,
             });
           })
           .catch(() => {
-            this.post({
+            if (this.disposed) return;
+            this.tryPost({
               type: "creds_save_ack",
               requestId: raw.requestId,
               errorCode: "creds_save_failed",

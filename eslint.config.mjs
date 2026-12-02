@@ -133,6 +133,11 @@ export default tseslint.config(
           message: OS_API_BAN_MESSAGE,
         },
         {
+          selector:
+            "ImportExpression[source.value=/^(?:node:)?(?:os|process|electron)$/]",
+          message: `${PLATFORM_BAN_MESSAGE} ${OS_API_BAN_MESSAGE}`,
+        },
+        {
           selector: "MemberExpression[object.name='process'][property.value='platform']",
           message: PLATFORM_BAN_MESSAGE,
         },

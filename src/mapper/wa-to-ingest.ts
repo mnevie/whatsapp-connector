@@ -116,22 +116,69 @@ function toNonEmptyString(value: unknown, maxLen: number): string | undefined {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
-function toNonNegativeInt(value: unknown): number | undefined {
+function decodeNumericLike(value: unknown): number | undefined {
   if (value === null || value === undefined) return undefined;
-  const num = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(num) || num < 0) return undefined;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "bigint") {
+    const num = Number(value);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  if (typeof value === "object") {
+    const maybeToNumber = (value as { toNumber?: unknown }).toNumber;
+    if (typeof maybeToNumber === "function") {
+      const num = (value as { toNumber(): number }).toNumber();
+      return typeof num === "number" && Number.isFinite(num) ? num : undefined;
+    }
+    if ("low" in value && "high" in value) {
+      const { low, high, unsigned } = value as {
+        low: unknown;
+        high: unknown;
+        unsigned?: unknown;
+      };
+      if (
+        typeof low === "number" &&
+        Number.isFinite(low) &&
+        typeof high === "number" &&
+        Number.isFinite(high)
+      ) {
+        const hi = unsigned ? high >>> 0 : high | 0;
+        const lo = low >>> 0;
+        const num = hi * 4_294_967_296 + lo;
+        return Number.isFinite(num) ? num : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function toNonNegativeInt(value: unknown): number | undefined {
+  const num = decodeNumericLike(value);
+  if (num === undefined || !Number.isFinite(num) || num < 0) return undefined;
   return Math.trunc(num);
 }
 
 function resolveOccurredAtDate(
-  messageTimestamp: WAMessage["messageTimestamp"] | number | string | null | undefined,
+  messageTimestamp:
+    | WAMessage["messageTimestamp"]
+    | number
+    | bigint
+    | string
+    | { toNumber(): number }
+    | { low: number; high: number; unsigned?: boolean }
+    | null
+    | undefined,
   fallbackNowMs: number,
 ): Date {
-  if (messageTimestamp === null || messageTimestamp === undefined) {
-    return new Date(fallbackNowMs);
-  }
-  const raw = typeof messageTimestamp === "number" ? messageTimestamp : Number(messageTimestamp);
-  if (!Number.isFinite(raw) || raw <= 0) {
+  const raw = decodeNumericLike(messageTimestamp);
+  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) {
     return new Date(fallbackNowMs);
   }
   // WhatsApp timestamps are Unix seconds; guard if milliseconds (> 10^12) ever arrive.
@@ -405,6 +452,7 @@ export class WhatsAppToIngestMapper {
   private readonly lidToPn = new Map<string, string>();
   private readonly pnToLid = new Map<string, string>();
   private readonly chatTitles = new Map<string, string>();
+  private historyChunkSeq = 0;
 
   constructor(options: WhatsAppMapperOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -952,11 +1000,10 @@ export class WhatsAppToIngestMapper {
           reaction.key?.fromMe && this.ownIdentity?.id
             ? this.ownIdentity.id
             : reaction.key?.participant || reaction.key?.remoteJid || normalizedRemote;
+        const rawReactionTs = decodeNumericLike(reaction.senderTimestampMs);
         const reactionTs = resolveOccurredAtDate(
-          reaction.senderTimestampMs
-            ? Number(reaction.senderTimestampMs)
-            : occurredAt.getTime(),
-          this.now(),
+          rawReactionTs && rawReactionTs > 0 ? rawReactionTs : occurredAt.getTime(),
+          occurredAt.getTime(),
         );
         const reactionIso = reactionTs.toISOString();
         const emoji = (reaction.text ?? "").trim();
@@ -978,14 +1025,82 @@ export class WhatsAppToIngestMapper {
       }
     }
 
+    const isRevokeStub =
+      waMessage.messageStubType === WAMessageStubType.REVOKE ||
+      (waMessage.messageStubType !== undefined &&
+        waMessage.messageStubType !== null &&
+        decodeNumericLike(waMessage.messageStubType) === WAMessageStubType.REVOKE);
+
     if (!waMessage.message) {
+      if (isRevokeStub) {
+        events.push({
+          sourceEventId: `wa_del:${messageId}:for_everyone`,
+          targetSourceEventId: messageId,
+          kind: "message.deleted",
+          occurredAt: occurredAtIso,
+          mode,
+          conversation,
+          transport: "whatsapp",
+          deletedAt: occurredAtIso,
+          deletionScope: "for_everyone",
+        } satisfies MessageDeletedEvent);
+      }
       return events;
     }
 
-    // Handle unwrapped editedMessage folded by event-buffer.js or direct upsert.
+    // Handle unwrapped editedMessage folded by event-buffer.js or nested protocolMessage.MESSAGE_EDIT.
     const rawMsg = waMessage.message;
     if (rawMsg.editedMessage?.message) {
       const inner = normalizeMessageContent(rawMsg.editedMessage.message);
+      const nestedProto = inner?.protocolMessage;
+      if (nestedProto) {
+        const targetId = nestedProto.key?.id || messageId;
+        const editedTs = nestedProto.timestampMs
+          ? resolveOccurredAtDate(nestedProto.timestampMs, occurredAt.getTime())
+          : occurredAt;
+        const editedAtIso = editedTs.toISOString();
+        const editMode = this.resolveDeliveryMode(
+          editedTs,
+          options.mode ?? (this.syncWindow.mode === "backfill" && fromHistorySync ? "backfill" : undefined),
+        );
+        if (nestedProto.editedMessage) {
+          const unwrappedEdit = normalizeMessageContent(nestedProto.editedMessage);
+          const body = extractMessageBodyContent(unwrappedEdit as WAMessageContent);
+          if (body) {
+            events.push({
+              sourceEventId: `wa_edit:${targetId}:${editedAtIso}`,
+              targetSourceEventId: targetId,
+              kind: "message.edited",
+              occurredAt: editedAtIso,
+              mode: editMode,
+              conversation,
+              editedAt: editedAtIso,
+              revision: editedAtIso,
+              message: {
+                transport: "whatsapp",
+                contentType: body.contentType,
+                ...(body.text ? { text: body.text } : {}),
+                ...(body.attachments ? { attachments: body.attachments } : {}),
+              },
+            } satisfies MessageEditedEvent);
+          }
+          return events;
+        }
+        if (nestedProto.type === 0) {
+          events.push({
+            sourceEventId: `wa_del:${targetId}:for_everyone`,
+            targetSourceEventId: targetId,
+            kind: "message.deleted",
+            occurredAt: editedAtIso,
+            mode: editMode,
+            conversation,
+            transport: "whatsapp",
+            deletedAt: editedAtIso,
+            deletionScope: "for_everyone",
+          } satisfies MessageDeletedEvent);
+          return events;
+        }
+      }
       const body = extractMessageBodyContent(inner as WAMessageContent);
       if (body) {
         const editedAtIso = occurredAtIso;
@@ -1135,7 +1250,10 @@ export class WhatsAppToIngestMapper {
       // 1. Live edit via messages.update (Baileys process-message.js:364-381)
       const editedInner = item.update?.message?.editedMessage?.message;
       if (editedInner) {
-        const unwrapped = normalizeMessageContent(editedInner);
+        const inner = normalizeMessageContent(editedInner);
+        const unwrapped = inner?.protocolMessage?.editedMessage
+          ? normalizeMessageContent(inner.protocolMessage.editedMessage)
+          : inner;
         const body = extractMessageBodyContent(unwrapped as WAMessageContent);
         if (body) {
           events.push({
@@ -1163,7 +1281,8 @@ export class WhatsAppToIngestMapper {
         item.update?.messageStubType === WAMessageStubType.REVOKE ||
         (item.update?.message === null &&
           item.update?.messageStubType !== undefined &&
-          Number(item.update.messageStubType) === WAMessageStubType.REVOKE)
+          item.update?.messageStubType !== null &&
+          decodeNumericLike(item.update.messageStubType) === WAMessageStubType.REVOKE)
       ) {
         events.push({
           sourceEventId: `wa_del:${targetId}:for_everyone`,
@@ -1231,7 +1350,7 @@ export class WhatsAppToIngestMapper {
           : reactorKey?.participant || reactorKey?.remoteJid || normalizedRemote;
 
       const occurredAt = resolveOccurredAtDate(
-        entry.reaction?.senderTimestampMs ? Number(entry.reaction.senderTimestampMs) : undefined,
+        entry.reaction?.senderTimestampMs,
         this.now(),
       );
       if (!this.isTimestampAllowedBySyncWindow(occurredAt, false)) {
@@ -1270,6 +1389,7 @@ export class WhatsAppToIngestMapper {
     lidPnMappings?: LIDMapping[];
     syncType?: number | null;
     progress?: number | null;
+    chunkOrder?: number | null;
     isLatest?: boolean;
   }): IngestEvent[] {
     const mode: DeliveryMode = this.syncWindow.mode === "backfill" ? "backfill" : "live";
@@ -1291,8 +1411,8 @@ export class WhatsAppToIngestMapper {
     // 3. Map messages filtered by D12 syncWindow, sorted chronologically for causal order.
     const messageEvents: IngestEvent[] = [];
     const sortedMessages = [...event.messages].sort((a, b) => {
-      const ta = Number(a.messageTimestamp ?? 0);
-      const tb = Number(b.messageTimestamp ?? 0);
+      const ta = resolveOccurredAtDate(a.messageTimestamp, 0).getTime();
+      const tb = resolveOccurredAtDate(b.messageTimestamp, 0).getTime();
       return ta - tb;
     });
     for (const msg of sortedMessages) {
@@ -1305,11 +1425,22 @@ export class WhatsAppToIngestMapper {
     }
 
     if (this.syncWindow.mode === "backfill") {
+      this.historyChunkSeq += 1;
+      const chunkParts: string[] = [];
+      if (event.chunkOrder !== null && event.chunkOrder !== undefined) {
+        chunkParts.push(`c${event.chunkOrder}`);
+      }
+      if (event.progress !== null && event.progress !== undefined) {
+        chunkParts.push(`p${event.progress}`);
+      }
+      chunkParts.push(`s${this.historyChunkSeq}`);
+      const chunkSuffix = chunkParts.join("_");
+
       const fromAt = this.syncWindow.fromAt.toISOString();
       const toAt = this.syncWindow.toAt.toISOString();
       const startIso = new Date(this.now()).toISOString();
       const started: HistoryStartedEvent = {
-        sourceEventId: `wa_hist_start:${fromAt}:${toAt}:${event.syncType ?? "sync"}`,
+        sourceEventId: `wa_hist_start:${fromAt}:${toAt}:${event.syncType ?? "sync"}:${chunkSuffix}`,
         kind: "history.started",
         occurredAt: startIso,
         mode: "backfill",
@@ -1327,7 +1458,7 @@ export class WhatsAppToIngestMapper {
         ...messageEvents,
       ];
       const completed: HistoryCompletedEvent = {
-        sourceEventId: `wa_hist_done:${fromAt}:${toAt}:${event.syncType ?? "sync"}`,
+        sourceEventId: `wa_hist_done:${fromAt}:${toAt}:${event.syncType ?? "sync"}:${chunkSuffix}`,
         kind: "history.completed",
         occurredAt: new Date(this.now()).toISOString(),
         mode: "backfill",

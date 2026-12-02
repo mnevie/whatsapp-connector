@@ -60,7 +60,8 @@ export interface OpenEncryptedSignalStoreOptions {
 }
 
 export function sanitizeSignalKeyId(id: string): string {
-  return id.replace(/\//g, "__").replace(/:/g, "-");
+  // SQLite TEXT primary keys store '/' and ':' natively; keep IDs injective/lossless.
+  return id;
 }
 
 export function signalNamespaceFor(category: keyof SignalDataTypeMap): string {

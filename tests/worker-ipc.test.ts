@@ -219,4 +219,80 @@ describe("Baileys IPC worker controller + main bridge", () => {
     // Also verify serializeWithBufferJson export works in worker path.
     expect(serializeWithBufferJson({ buf: Buffer.from("ok") })).toContain("Buffer");
   });
+
+  it("does not emit unhandledRejection if bridge.dispose() runs while onKeysSet/onKeysGet/onCredsUpdate are pending", async () => {
+    const toMain = new EventEmitter();
+    const transport: WorkerTransport = {
+      postMessage() {},
+      onMessage(listener) {
+        toMain.on("message", listener);
+        return () => toMain.off("message", listener);
+      },
+      onExit(listener) {
+        toMain.on("exit", listener);
+        return () => toMain.off("exit", listener);
+      },
+      kill() {
+        return true;
+      },
+    };
+
+    let resolveKeysSet!: () => void;
+    let rejectKeysGet!: (err: Error) => void;
+    let resolveCreds!: () => void;
+
+    const bridge = new BaileysWorkerBridge({
+      transport,
+      handlers: {
+        onKeysGet: () =>
+          new Promise<Record<string, string>>((_resolve, reject) => {
+            rejectKeysGet = reject;
+          }),
+        onKeysSet: () =>
+          new Promise<void>((resolve) => {
+            resolveKeysSet = resolve;
+          }),
+        onCredsUpdate: () =>
+          new Promise<void>((resolve) => {
+            resolveCreds = resolve;
+          }),
+      },
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      toMain.emit("message", {
+        type: "keys_set",
+        requestId: "req-keys-set-1",
+        entries: [{ category: "pre-key", id: "1", valueJson: "{}" }],
+      });
+      toMain.emit("message", {
+        type: "keys_get",
+        requestId: "req-keys-get-1",
+        category: "pre-key",
+        ids: ["1"],
+      });
+      toMain.emit("message", {
+        type: "creds_update",
+        requestId: "req-creds-1",
+        credsJson: "{}",
+      });
+
+      bridge.dispose();
+
+      resolveKeysSet();
+      rejectKeysGet(new Error("late failure"));
+      resolveCreds();
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
