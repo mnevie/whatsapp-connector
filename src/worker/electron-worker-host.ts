@@ -236,16 +236,22 @@ export class BaileysWorkerBridge {
 
   private callRpc<T>(
     buildMessage: (requestId: string) => MainToWorkerMessage,
+    timeoutMsOverride?: number,
   ): Promise<T> {
     if (this.disposed) {
       return Promise.reject(new Error("BaileysWorkerBridge is disposed."));
     }
     const requestId = randomUUID();
+    const timeoutMs = timeoutMsOverride ?? this.rpcTimeoutMs;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(requestId);
-        reject(new Error(`Worker RPC timed out (${requestId})`));
-      }, this.rpcTimeoutMs);
+        reject(
+          Object.assign(new Error(`Worker RPC timed out (${requestId})`), {
+            code: "wa_worker_rpc_timeout",
+          }),
+        );
+      }, timeoutMs);
       this.pendingRpcs.set(requestId, {
         resolve: resolve as (v: unknown) => void,
         reject,
@@ -289,7 +295,11 @@ export class BaileysWorkerBridge {
         if (!pending) return;
         clearTimeout(pending.timer);
         this.pendingRpcs.delete(raw.requestId);
-        pending.reject(new Error(`${raw.errorCode}: ${raw.message}`));
+        pending.reject(
+          Object.assign(new Error(`${raw.errorCode}: ${raw.message}`), {
+            code: raw.errorCode,
+          }),
+        );
         return;
       }
       case "keys_get": {
@@ -512,6 +522,25 @@ export class BaileysWorkerBridge {
       requestId,
       jids: [...jids],
     }));
+  }
+
+  async downloadMedia(
+    message: WAMessage,
+    options: { maxBytes: number; timeoutMs?: number },
+  ): Promise<Uint8Array> {
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    const bridgeTimeoutMs = Math.max(this.rpcTimeoutMs, timeoutMs + 5_000);
+    const res = await this.callRpc<{ bytes: Uint8Array }>(
+      (requestId) => ({
+        type: "download_media",
+        requestId,
+        message,
+        maxBytes: options.maxBytes,
+        timeoutMs,
+      }),
+      bridgeTimeoutMs,
+    );
+    return res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(res.bytes);
   }
 
   dispose(): void {

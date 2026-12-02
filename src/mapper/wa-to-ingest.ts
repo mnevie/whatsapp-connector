@@ -1,5 +1,6 @@
 import {
   WAMessageStubType,
+  getUrlFromDirectPath,
   isJidGroup,
   isJidNewsletter,
   isJidStatusBroadcast,
@@ -15,6 +16,7 @@ import {
   type WAMessageKey,
   type WAMessageUpdate,
 } from "@whiskeysockets/baileys";
+import { normalizeMediaMimeType } from "@mnevie/connector-kit/media";
 import {
   LATE_ARRIVAL_THRESHOLD_SEC,
   type AccountProfileEvent,
@@ -1600,4 +1602,274 @@ export class WhatsAppToIngestMapper {
 
     return [...lidEvents, ...contactEvents, ...chatEvents, ...messageEvents];
   }
+}
+
+const ATTACHMENT_MIME_EXTENSION_MAP: Record<string, string> = {
+  "application/pdf": ".pdf",
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/heic": ".heic",
+  "text/calendar": ".ics",
+};
+
+export interface DownloadableMediaDescriptor {
+  conversationExternalId: string;
+  targetSourceEventId: string;
+  eventKind: "message.created" | "message.edited";
+  attachmentIndex: number;
+  kind: AttachmentKind;
+  mimeType?: string;
+  fileName?: string;
+  sizeBytes?: number;
+  hasMediaKeys: boolean;
+  downloadableMessage?: WAMessage;
+}
+
+export function synthesizeAttachmentFileName(params: {
+  kind: AttachmentKind;
+  mimeType: string;
+  messageId: string;
+  rawFileName?: string;
+}): string {
+  const cleanedRaw = toNonEmptyString(params.rawFileName, 256);
+  if (cleanedRaw) {
+    return cleanedRaw;
+  }
+  const normalizedMime = normalizeMediaMimeType(params.mimeType);
+  const ext = ATTACHMENT_MIME_EXTENSION_MAP[normalizedMime] ?? ".bin";
+  const cleanId = params.messageId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "msg";
+  const base = `${params.kind}-${cleanId}`;
+  const maxBaseLen = Math.max(1, 256 - ext.length);
+  return `${base.slice(0, maxBaseLen)}${ext}`;
+}
+
+function extractMediaDescriptorFromUnwrapped(params: {
+  conversationExternalId: string;
+  targetSourceEventId: string;
+  eventKind: "message.created" | "message.edited";
+  key: WAMessageKey;
+  content: WAMessageContent | null | undefined;
+}): DownloadableMediaDescriptor[] {
+  if (!params.content) return [];
+  const primaryType = getPrimaryMessageType(params.content);
+  if (!primaryType) return [];
+
+  let kind: AttachmentKind | null = null;
+  let mediaField:
+    | "imageMessage"
+    | "videoMessage"
+    | "audioMessage"
+    | "documentMessage"
+    | "stickerMessage"
+    | null = null;
+  let rawFileName: unknown;
+
+  switch (primaryType) {
+    case "imageMessage":
+      kind = "image";
+      mediaField = "imageMessage";
+      break;
+    case "videoMessage":
+      kind = "video";
+      mediaField = "videoMessage";
+      break;
+    case "audioMessage":
+      kind = "audio";
+      mediaField = "audioMessage";
+      break;
+    case "documentMessage":
+      kind = "document";
+      mediaField = "documentMessage";
+      rawFileName =
+        params.content.documentMessage?.fileName ?? params.content.documentMessage?.title;
+      break;
+    case "stickerMessage":
+      kind = "sticker";
+      mediaField = "stickerMessage";
+      break;
+    default:
+      // Explicitly exclude contactMessage / contactsArrayMessage and non-media types.
+      return [];
+  }
+
+  const rawMedia = params.content[mediaField] as
+    | {
+        url?: string | null;
+        directPath?: string | null;
+        mediaKey?: Uint8Array | null;
+        mimetype?: string | null;
+        fileLength?: unknown;
+      }
+    | null
+    | undefined;
+  if (!rawMedia) return [];
+
+  const mimeType = toNonEmptyString(rawMedia.mimetype, 128);
+  const fileName = toNonEmptyString(rawFileName, 256);
+  const sizeBytes = toNonNegativeInt(rawMedia.fileLength);
+  const directPath = toNonEmptyString(rawMedia.directPath, 2048);
+  const existingUrl = toNonEmptyString(rawMedia.url, 4096);
+  const hasMediaKey = Boolean(
+    rawMedia.mediaKey &&
+      (rawMedia.mediaKey instanceof Uint8Array
+        ? rawMedia.mediaKey.byteLength > 0
+        : String(rawMedia.mediaKey).length > 0),
+  );
+  const hasLocation = Boolean(existingUrl || directPath);
+  const hasMediaKeys = hasMediaKey && hasLocation;
+
+  let downloadableMessage: WAMessage | undefined;
+  if (hasMediaKeys) {
+    const clonedMedia: Record<string, unknown> = { ...rawMedia };
+    if (!("url" in clonedMedia) || !clonedMedia.url) {
+      if (directPath) {
+        clonedMedia.url = getUrlFromDirectPath(directPath);
+      }
+    }
+    downloadableMessage = {
+      key: {
+        ...params.key,
+        remoteJid: params.conversationExternalId,
+        id: params.targetSourceEventId,
+      },
+      message: {
+        [mediaField]: clonedMedia,
+      } as WAMessageContent,
+    };
+  }
+
+  return [
+    {
+      conversationExternalId: params.conversationExternalId,
+      targetSourceEventId: params.targetSourceEventId,
+      eventKind: params.eventKind,
+      attachmentIndex: 0,
+      kind,
+      ...(mimeType ? { mimeType } : {}),
+      ...(fileName ? { fileName } : {}),
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+      hasMediaKeys,
+      ...(downloadableMessage ? { downloadableMessage } : {}),
+    },
+  ];
+}
+
+export function extractDownloadableMediaFromWAMessage(
+  waMessage: WAMessage,
+): DownloadableMediaDescriptor[] {
+  const remoteJid = waMessage.key?.remoteJid;
+  const messageId = waMessage.key?.id;
+  if (!remoteJid || !messageId || isJidStatusBroadcast(remoteJid) || !waMessage.message) {
+    return [];
+  }
+
+  const normalizedRemote = jidNormalizedUser(remoteJid);
+  const rawMsg = waMessage.message;
+  const maybeEditWrapper = unwrapOuterWrappersExceptEdit(rawMsg);
+  if (maybeEditWrapper?.editedMessage?.message) {
+    const inner = normalizeMessageContent(maybeEditWrapper.editedMessage.message);
+    const nestedProto = inner?.protocolMessage;
+    if (nestedProto) {
+      if (nestedProto.type === 0 || !nestedProto.editedMessage) {
+        return [];
+      }
+      const targetId = nestedProto.key?.id || messageId;
+      const unwrappedEdit = normalizeMessageContent(nestedProto.editedMessage);
+      return extractMediaDescriptorFromUnwrapped({
+        conversationExternalId: normalizedRemote,
+        targetSourceEventId: targetId,
+        eventKind: "message.edited",
+        key: waMessage.key,
+        content: unwrappedEdit as WAMessageContent,
+      });
+    }
+    return extractMediaDescriptorFromUnwrapped({
+      conversationExternalId: normalizedRemote,
+      targetSourceEventId: messageId,
+      eventKind: "message.edited",
+      key: waMessage.key,
+      content: inner as WAMessageContent,
+    });
+  }
+
+  const unwrapped = normalizeMessageContent(rawMsg);
+  if (!unwrapped || unwrapped.reactionMessage) {
+    return [];
+  }
+
+  if (unwrapped.protocolMessage) {
+    const protoMsg = unwrapped.protocolMessage;
+    const targetId = protoMsg.key?.id || messageId;
+    if (targetId && protoMsg.editedMessage) {
+      const inner = normalizeMessageContent(protoMsg.editedMessage);
+      return extractMediaDescriptorFromUnwrapped({
+        conversationExternalId: normalizedRemote,
+        targetSourceEventId: targetId,
+        eventKind: "message.edited",
+        key: waMessage.key,
+        content: inner as WAMessageContent,
+      });
+    }
+    return [];
+  }
+
+  return extractMediaDescriptorFromUnwrapped({
+    conversationExternalId: normalizedRemote,
+    targetSourceEventId: messageId,
+    eventKind: "message.created",
+    key: waMessage.key,
+    content: unwrapped as WAMessageContent,
+  });
+}
+
+export function extractDownloadableMediaFromWAMessageUpdate(
+  item: WAMessageUpdate,
+): DownloadableMediaDescriptor[] {
+  const remoteJid = item.key?.remoteJid;
+  const targetId = item.key?.id;
+  if (!remoteJid || !targetId || isJidStatusBroadcast(remoteJid)) {
+    return [];
+  }
+  const normalizedRemote = jidNormalizedUser(remoteJid);
+
+  const maybeEdit = unwrapOuterWrappersExceptEdit(
+    item.update?.message as WAMessageContent | null | undefined,
+  );
+  const editedInner = maybeEdit?.editedMessage?.message;
+  if (editedInner) {
+    const inner = normalizeMessageContent(editedInner);
+    const nestedProto = inner?.protocolMessage;
+    if (nestedProto?.type === 0) {
+      return [];
+    }
+    const effectiveTargetId = nestedProto?.key?.id || targetId;
+    const unwrapped = nestedProto?.editedMessage
+      ? normalizeMessageContent(nestedProto.editedMessage)
+      : inner;
+    return extractMediaDescriptorFromUnwrapped({
+      conversationExternalId: normalizedRemote,
+      targetSourceEventId: effectiveTargetId,
+      eventKind: "message.edited",
+      key: item.key,
+      content: unwrapped as WAMessageContent,
+    });
+  }
+
+  if (maybeEdit?.protocolMessage) {
+    const protoMsg = maybeEdit.protocolMessage;
+    const effectiveTargetId = protoMsg.key?.id || targetId;
+    if (protoMsg.editedMessage) {
+      const inner = normalizeMessageContent(protoMsg.editedMessage);
+      return extractMediaDescriptorFromUnwrapped({
+        conversationExternalId: normalizedRemote,
+        targetSourceEventId: effectiveTargetId,
+        eventKind: "message.edited",
+        key: item.key,
+        content: inner as WAMessageContent,
+      });
+    }
+  }
+
+  return [];
 }

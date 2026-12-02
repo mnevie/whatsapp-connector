@@ -11,6 +11,7 @@ import {
 } from "../store/signal-store.js";
 import {
   BaileysPassiveSession,
+  type DownloadMediaImpl,
   type SocketFactory,
 } from "./baileys-session.js";
 import {
@@ -24,6 +25,7 @@ import {
 
 export interface BaileysWorkerControllerDeps {
   socketFactory?: SocketFactory;
+  downloadMediaImpl?: DownloadMediaImpl;
   now?: () => number;
   rpcTimeoutMs?: number;
   pairingCodeMode?: boolean;
@@ -234,6 +236,7 @@ export function createBaileysWorkerController(
         session = factory({
           loadAuth: createIpcAuthLoader(msg.credsJson),
           socketFactory: deps.socketFactory,
+          downloadMediaImpl: deps.downloadMediaImpl,
           now: deps.now,
           pairingCodeMode: msg.pairingCodeMode ?? deps.pairingCodeMode,
           handlers: {
@@ -367,6 +370,38 @@ export function createBaileysWorkerController(
       case "get_lid_pn_mappings": {
         const data = session ? await session.getCachedLidPnMappings(msg.jids) : [];
         post({ type: "rpc_result", requestId: msg.requestId, ok: true, data });
+        return;
+      }
+      case "download_media": {
+        if (!session) {
+          post({
+            type: "rpc_error",
+            requestId: msg.requestId,
+            errorCode: "session_not_started",
+            message: "Baileys session is not started.",
+          });
+          return;
+        }
+        try {
+          const bytes = await session.downloadMedia(msg.message, {
+            maxBytes: msg.maxBytes,
+            timeoutMs: msg.timeoutMs,
+          });
+          post({ type: "rpc_result", requestId: msg.requestId, ok: true, data: { bytes } });
+        } catch (err) {
+          const rawCode =
+            err && typeof err === "object" && "code" in err
+              ? (err as { code?: unknown }).code
+              : undefined;
+          const errorCode =
+            typeof rawCode === "string" && rawCode.trim() ? rawCode.trim() : "wa_media_download_failed";
+          post({
+            type: "rpc_error",
+            requestId: msg.requestId,
+            errorCode,
+            message: errorCode,
+          });
+        }
         return;
       }
     }

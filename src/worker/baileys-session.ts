@@ -1,13 +1,17 @@
+import type { Readable } from "node:stream";
 import type { Boom } from "@hapi/boom";
 import makeWASocket, {
   DisconnectReason,
+  downloadMediaMessage,
   jidNormalizedUser,
   type AuthenticationState,
   type BaileysEventMap,
   type GroupMetadata,
   type LIDMapping,
+  type MediaDownloadOptions,
   type NewsletterMetadata,
   type UserFacingSocketConfig,
+  type WAMessage,
   type WASocket,
 } from "@whiskeysockets/baileys";
 import type { ILogger } from "@whiskeysockets/baileys/lib/Utils/logger.js";
@@ -100,6 +104,45 @@ export interface BaileysSessionHandlers {
 
 export type SocketFactory = (config: UserFacingSocketConfig) => WASocket;
 
+export type DownloadMediaImpl = (
+  message: WAMessage,
+  type: "stream",
+  options: MediaDownloadOptions,
+  ctx?: {
+    reuploadRequest: (msg: WAMessage) => Promise<WAMessage>;
+    logger: ILogger;
+  },
+) => Promise<Readable>;
+
+function createSanitizedMediaError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function mapMediaDownloadError(err: unknown): Error & { code: string } {
+  if (err && typeof err === "object" && "code" in err) {
+    const existingCode = (err as { code?: unknown }).code;
+    if (typeof existingCode === "string" && existingCode.startsWith("wa_media_")) {
+      return createSanitizedMediaError(existingCode, existingCode);
+    }
+  }
+  const statusCode =
+    (err as { output?: { statusCode?: unknown }; status?: unknown })?.output?.statusCode ??
+    (err as { status?: unknown })?.status;
+  if (statusCode === 404 || statusCode === 410) {
+    return createSanitizedMediaError(
+      "wa_media_not_found",
+      "WhatsApp media asset not found or expired.",
+    );
+  }
+  if (statusCode === 401 || statusCode === 403) {
+    return createSanitizedMediaError(
+      "wa_media_unauthorized",
+      "WhatsApp media download unauthorized.",
+    );
+  }
+  return createSanitizedMediaError("wa_media_download_failed", "WhatsApp media download failed.");
+}
+
 export interface BaileysPassiveSessionOptions {
   loadAuth: () => Promise<{
     state: AuthenticationState;
@@ -107,6 +150,7 @@ export interface BaileysPassiveSessionOptions {
   }>;
   handlers: BaileysSessionHandlers;
   socketFactory?: SocketFactory;
+  downloadMediaImpl?: DownloadMediaImpl;
   now?: () => number;
   newsletterTimeoutMs?: number;
   pairingCodeMode?: boolean;
@@ -116,6 +160,7 @@ export class BaileysPassiveSession {
   private readonly loadAuth: BaileysPassiveSessionOptions["loadAuth"];
   private readonly handlers: BaileysSessionHandlers;
   private readonly socketFactory: SocketFactory;
+  private readonly downloadMediaImpl: DownloadMediaImpl;
   private readonly now: () => number;
   private readonly newsletterTimeoutMs: number;
   private readonly pairingCodeMode: boolean;
@@ -135,6 +180,9 @@ export class BaileysPassiveSession {
     this.loadAuth = options.loadAuth;
     this.handlers = options.handlers;
     this.socketFactory = options.socketFactory ?? makeWASocket;
+    this.downloadMediaImpl =
+      options.downloadMediaImpl ??
+      ((message, type, mediaOpts, ctx) => downloadMediaMessage(message, type, mediaOpts, ctx));
     this.now = options.now ?? (() => Date.now());
     this.newsletterTimeoutMs = options.newsletterTimeoutMs ?? 10_000;
     this.pairingCodeMode = options.pairingCodeMode ?? false;
@@ -468,5 +516,145 @@ export class BaileysPassiveSession {
       }
     }
     return mappings;
+  }
+
+  async downloadMedia(
+    message: WAMessage,
+    options: { maxBytes: number; timeoutMs?: number },
+  ): Promise<Uint8Array> {
+    const socket = this.socket;
+    if (!socket) {
+      throw createSanitizedMediaError(
+        "wa_socket_unavailable",
+        "WhatsApp socket is unavailable for media download.",
+      );
+    }
+    const maxBytes = options.maxBytes;
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+      throw createSanitizedMediaError(
+        "wa_media_payload_too_large",
+        "Attachment size exceeds configured maxBytes limit.",
+      );
+    }
+    const timeoutMs = options.timeoutMs ?? 30_000;
+
+    let timedOut = false;
+    let tooLarge = false;
+    let activeStream: Readable | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const timeoutErr = createSanitizedMediaError(
+          "wa_media_download_timeout",
+          "WhatsApp media download timed out.",
+        );
+        if (activeStream && !activeStream.destroyed) {
+          activeStream.destroy(timeoutErr);
+        }
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+    // Prevent unhandled rejection if download settles cleanly right as timer triggers.
+    timeoutPromise.catch(() => {});
+
+    const runDownload = async (): Promise<Uint8Array> => {
+      const stream = await Promise.race([
+        this.downloadMediaImpl(
+          message,
+          "stream",
+          {},
+          {
+            reuploadRequest: (msg) => socket.updateMediaMessage(msg),
+            logger: createSilentBaileysLogger(),
+          },
+        ),
+        timeoutPromise,
+      ]);
+
+      if (timedOut) {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+        throw createSanitizedMediaError(
+          "wa_media_download_timeout",
+          "WhatsApp media download timed out.",
+        );
+      }
+
+      activeStream = stream;
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      for await (const rawChunk of stream) {
+        if (timedOut) {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+          throw createSanitizedMediaError(
+            "wa_media_download_timeout",
+            "WhatsApp media download timed out.",
+          );
+        }
+        const chunk = Buffer.isBuffer(rawChunk)
+          ? rawChunk
+          : Buffer.from(rawChunk as Uint8Array);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          tooLarge = true;
+          stream.destroy();
+          throw createSanitizedMediaError(
+            "wa_media_payload_too_large",
+            "WhatsApp media stream exceeded maxBytes limit.",
+          );
+        }
+        chunks.push(chunk);
+      }
+
+      if (timedOut) {
+        throw createSanitizedMediaError(
+          "wa_media_download_timeout",
+          "WhatsApp media download timed out.",
+        );
+      }
+      if (tooLarge) {
+        throw createSanitizedMediaError(
+          "wa_media_payload_too_large",
+          "WhatsApp media stream exceeded maxBytes limit.",
+        );
+      }
+      if (totalBytes === 0) {
+        throw createSanitizedMediaError(
+          "wa_media_empty_payload",
+          "WhatsApp media stream was empty.",
+        );
+      }
+
+      const combined = Buffer.concat(chunks, totalBytes);
+      return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
+    };
+
+    try {
+      return await Promise.race([runDownload(), timeoutPromise]);
+    } catch (err) {
+      if (tooLarge) {
+        throw createSanitizedMediaError(
+          "wa_media_payload_too_large",
+          "WhatsApp media stream exceeded maxBytes limit.",
+        );
+      }
+      if (timedOut) {
+        throw createSanitizedMediaError(
+          "wa_media_download_timeout",
+          "WhatsApp media download timed out.",
+        );
+      }
+      throw mapMediaDownloadError(err);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
   }
 }

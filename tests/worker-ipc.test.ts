@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { type WASocket } from "@whiskeysockets/baileys";
 import { createInMemorySecretStore } from "@mnevie/connector-kit/platform";
 import { EncryptedConnectorStore } from "@mnevie/connector-kit/storage";
@@ -87,6 +88,12 @@ describe("Baileys IPC worker controller + main bridge", () => {
     } | null = null;
 
     const controller = createBaileysWorkerController(port, {
+      downloadMediaImpl: async (msg) => {
+        if (msg.key?.id === "MEDIA_TOO_BIG") {
+          return Readable.from([Buffer.alloc(16, 7)]);
+        }
+        return Readable.from([Buffer.from("ipc-media-bytes")]);
+      },
       socketFactory: (config) => {
         socketAuth = config.auth as unknown as typeof socketAuth;
         return {
@@ -94,6 +101,7 @@ describe("Baileys IPC worker controller + main bridge", () => {
           user: { id: "15550001111@s.whatsapp.net", lid: "11223344@lid", name: "Pat" },
           sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
           resyncAppState: vi.fn().mockResolvedValue(undefined),
+          updateMediaMessage: vi.fn(async (m) => m),
           requestPairingCode: vi.fn().mockResolvedValue("PAIR-8899"),
           groupMetadata: vi.fn().mockResolvedValue({
             id: "120363041234567890@g.us",
@@ -185,6 +193,27 @@ describe("Baileys IPC worker controller + main bridge", () => {
     expect(await bridge.getLidPnMappings(["15551234567@s.whatsapp.net"])).toEqual([
       { pn: "15551234567@s.whatsapp.net", lid: "99887766@lid" },
     ]);
+
+    const downloaded = await bridge.downloadMedia(
+      {
+        key: { remoteJid: "15551234567@s.whatsapp.net", id: "MEDIA_OK" },
+        message: { imageMessage: { url: "https://mmg.whatsapp.net/ok", mediaKey: Buffer.alloc(32, 1) } },
+      },
+      { maxBytes: 1024, timeoutMs: 5_000 },
+    );
+    expect(Buffer.from(downloaded).toString("utf8")).toBe("ipc-media-bytes");
+
+    await expect(
+      bridge.downloadMedia(
+        {
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "MEDIA_TOO_BIG" },
+          message: { imageMessage: { url: "https://mmg.whatsapp.net/big", mediaKey: Buffer.alloc(32, 1) } },
+        },
+        { maxBytes: 8, timeoutMs: 5_000 },
+      ),
+    ).rejects.toMatchObject({
+      code: "wa_media_payload_too_large",
+    });
 
     await bridge.stop(false);
     bridge.dispose();

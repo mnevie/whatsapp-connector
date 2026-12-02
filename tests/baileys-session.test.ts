@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
 import { DisconnectReason, initAuthCreds, type WASocket } from "@whiskeysockets/baileys";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -230,5 +231,94 @@ describe("BaileysPassiveSession", () => {
         name: "Top Name",
       } as unknown as Parameters<typeof extractNewsletterName>[0]),
     ).toBe("Top Name");
+  });
+
+  it("downloadMedia streams bytes, forwards reuploadRequest on 404, destroys oversized streams, enforces timeout, and sanitizes errors", async () => {
+    const ev = new EventEmitter();
+    const updateMediaMessage = vi.fn(async (msg) => msg);
+    let streamDestroyed = false;
+
+    const downloadMediaImpl = vi
+      .fn()
+      // 1. Happy path + 404 reuploadRequest invocation
+      .mockImplementationOnce(async (msg, _type, _opts, ctx) => {
+        await ctx!.reuploadRequest(msg);
+        return Readable.from([Buffer.from("hello "), Buffer.from("world")]);
+      })
+      // 2. Oversized stream -> destroyed before buffering remaining chunks
+      .mockImplementationOnce(async () => {
+        const chunks = [Buffer.alloc(6, 1), Buffer.alloc(6, 2), Buffer.alloc(6, 3)];
+        let idx = 0;
+        const stream = new Readable({
+          read() {
+            if (idx < chunks.length) {
+              this.push(chunks[idx++]);
+            } else {
+              this.push(null);
+            }
+          },
+          destroy(err, cb) {
+            streamDestroyed = true;
+            cb(err);
+          },
+        });
+        return stream;
+      })
+      // 3. Timeout
+      .mockImplementationOnce(async () => {
+        const hanging = new Readable({ read() {} });
+        return hanging;
+      })
+      // 4. Raw URL / token error sanitized
+      .mockRejectedValueOnce(new Error("GET https://mmg.whatsapp.net/secret?token=abc failed for 15551234567@s.whatsapp.net"));
+
+    const session = new BaileysPassiveSession({
+      loadAuth: async () => ({
+        state: { creds: initAuthCreds(), keys: { get: async () => ({}), set: async () => {} } },
+        saveCreds: async () => {},
+      }),
+      socketFactory: () =>
+        ({
+          ev,
+          sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+          resyncAppState: vi.fn().mockResolvedValue(undefined),
+          updateMediaMessage,
+          end: vi.fn(),
+          logout: vi.fn().mockResolvedValue(undefined),
+        }) as unknown as WASocket,
+      downloadMediaImpl,
+      handlers: {},
+    });
+
+    await session.connect();
+
+    const sampleMsg = {
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "MEDIA_1" },
+      message: { imageMessage: { url: "https://mmg.whatsapp.net/1", mediaKey: Buffer.alloc(32, 1) } },
+    };
+
+    const bytes = await session.downloadMedia(sampleMsg, { maxBytes: 100 });
+    expect(Buffer.from(bytes).toString("utf8")).toBe("hello world");
+    expect(updateMediaMessage).toHaveBeenCalledTimes(1);
+
+    await expect(session.downloadMedia(sampleMsg, { maxBytes: 10 })).rejects.toMatchObject({
+      code: "wa_media_payload_too_large",
+    });
+    expect(streamDestroyed).toBe(true);
+
+    await expect(
+      session.downloadMedia(sampleMsg, { maxBytes: 100, timeoutMs: 25 }),
+    ).rejects.toMatchObject({
+      code: "wa_media_download_timeout",
+    });
+
+    const sanitizedErr = await session
+      .downloadMedia(sampleMsg, { maxBytes: 100 })
+      .catch((err: unknown) => err);
+    expect((sanitizedErr as { code?: string }).code).toBe("wa_media_download_failed");
+    expect((sanitizedErr as Error).message).not.toContain("mmg.whatsapp.net");
+    expect((sanitizedErr as Error).message).not.toContain("15551234567");
+
+    await session.disconnect(false);
   });
 });

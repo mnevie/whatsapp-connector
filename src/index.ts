@@ -30,6 +30,7 @@ export * from "./worker/baileys-session.js";
 export * from "./worker/baileys-worker.js";
 export * from "./worker/electron-worker-host.js";
 export * from "./mapper/wa-to-ingest.js";
+export * from "./media/wa-attachment-uploader.js";
 export * from "./runtime/whatsapp-connector-service.js";
 export * from "./ui/ipc-types.js";
 export * from "./ui/control-window.js";
