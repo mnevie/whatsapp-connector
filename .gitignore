@@ -3,7 +3,8 @@ dist/
 out/
 release/
 release-smoke/
-build/
+build/*
+!build/entitlements*.plist
 coverage/
 *.log
 *.tsbuildinfo

@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mnevie WhatsApp Connector</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f7f8fa;
+        --card: #ffffff;
+        --border: #e2e6ee;
+        --text: #111827;
+        --muted: #6b7280;
+        --primary: #15803d;
+        --primary-hover: #166534;
+        --danger: #b91c1c;
+        --danger-bg: #fee2e2;
+        --warn: #92400e;
+        --warn-bg: #fef3c7;
+        --ok-bg: #dcfce7;
+        --ok-text: #166534;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.45;
+      }
+      .shell {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 18px 20px 28px;
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      h1 { font-size: 18px; margin: 0; }
+      .sub { font-size: 12px; color: var(--muted); }
+      .badge {
+        display: inline-block;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: #e5e7eb;
+        color: #1f2937;
+      }
+      .badge[data-status="connected"] { background: var(--ok-bg); color: var(--ok-text); }
+      .badge[data-status="paused"] { background: var(--warn-bg); color: var(--warn); }
+      .badge[data-status="requires_reconnect"],
+      .badge[data-status="update_required"],
+      .badge[data-status="takeover_displaced"] {
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+      .banner {
+        border-radius: 8px;
+        padding: 11px 14px;
+        margin-bottom: 12px;
+        font-size: 13px;
+        border: 1px solid transparent;
+      }
+      .banner.warn { background: var(--warn-bg); color: var(--warn); border-color: #fcd34d; }
+      .banner.danger { background: var(--danger-bg); color: var(--danger); border-color: #fca5a5; }
+      .banner-actions { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+      .tabs {
+        display: flex;
+        gap: 6px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 14px;
+      }
+      .tab {
+        background: none;
+        border: none;
+        padding: 8px 14px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--muted);
+        cursor: pointer;
+        border-bottom: 2px solid transparent;
+      }
+      .tab.active {
+        color: var(--text);
+        border-bottom-color: var(--primary);
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px;
+        margin-bottom: 14px;
+      }
+      .card h2 { font-size: 15px; margin: 0 0 8px; }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 10px;
+      }
+      .metric {
+        background: #f9fafb;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+      }
+      .metric .label { font-size: 11px; color: var(--muted); }
+      .metric .val { font-size: 14px; font-weight: 600; margin-top: 2px; word-break: break-all; }
+      .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+      .btn {
+        border: 1px solid var(--border);
+        background: #fff;
+        color: var(--text);
+        border-radius: 7px;
+        padding: 7px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn:hover:not(:disabled) { background: #f3f4f6; }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+      .btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
+      .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+      input[type="text"], input[type="tel"], select {
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 7px 10px;
+        font-size: 13px;
+        background: #fff;
+      }
+      .qr-box {
+        margin-top: 12px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 14px;
+        border: 1px dashed var(--border);
+        border-radius: 8px;
+        background: #fafafa;
+      }
+      .qr-box img { width: 220px; height: 220px; }
+      .pairing-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: 3px;
+        padding: 10px 14px;
+        background: #f3f4f6;
+        border-radius: 8px;
+        margin-top: 10px;
+        display: inline-block;
+      }
+      .chat-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-height: 340px; overflow-y: auto; }
+      .chat-item {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 11px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+      }
+      .chat-item.excluded { background: #f9fafb; opacity: 0.78; }
+      .chat-meta { min-width: 0; }
+      .chat-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .chat-sub { font-size: 11px; color: var(--muted); }
+      .chat-controls { display: flex; gap: 12px; align-items: center; flex-shrink: 0; font-size: 12px; }
+      pre {
+        background: #0f172a;
+        color: #e2e8f0;
+        padding: 12px;
+        border-radius: 8px;
+        font-size: 11px;
+        max-height: 240px;
+        overflow: auto;
+      }
+      .hidden { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <header>
+        <div>
+          <h1>Mnevie WhatsApp Connector</h1>
+          <div class="sub" id="header-sub">Loading connector state…</div>
+        </div>
+        <span class="badge" id="status-badge" data-status="disconnected">Disconnected</span>
+      </header>
+
+      <div id="takeover-banner" class="banner danger hidden">
+        <strong>Active on another computer.</strong>
+        <div>This device's local WhatsApp session and credentials were wiped cleanly because another computer took over your installation.</div>
+        <div class="banner-actions">
+          <button class="btn primary" id="btn-takeover-here">Sign in &amp; Take Over Here</button>
+        </div>
+      </div>
+
+      <div id="update-banner" class="banner danger hidden">
+        <strong id="update-banner-title">Update Required</strong>
+        <div id="update-banner-body">A newer connector version is required before syncing can resume.</div>
+        <div class="banner-actions">
+          <button class="btn primary" id="btn-banner-download-update">Download &amp; Restart</button>
+        </div>
+      </div>
+
+      <div id="offline-nudge-banner" class="banner warn hidden">
+        <strong>Offline for more than 24 hours.</strong>
+        <div id="offline-nudge-body">WhatsApp has been disconnected for over 24 hours. Reconnect to resume memory capture.</div>
+      </div>
+
+      <div id="error-banner" class="banner warn hidden"></div>
+
+      <div id="risk-gate-card" class="card hidden">
+        <h2>Important Account-Risk Disclosure</h2>
+        <p style="font-size: 13px; margin: 0 0 10px;">
+          Mnevie WhatsApp Connector links to your WhatsApp account using an <strong>unofficial linked-device protocol</strong>.
+          WhatsApp does not officially endorse third-party desktop clients and may restrict or suspend accounts that use unofficial clients.
+        </p>
+        <p style="font-size: 12px; color: var(--muted); margin: 0 0 12px;">
+          Your WhatsApp messages and Signal encryption keys stay locally on this device in encrypted storage. You control which chats are excluded and whether attachments are uploaded.
+        </p>
+        <label class="row" style="font-size: 13px; margin-bottom: 12px; cursor: pointer;">
+          <input type="checkbox" id="chk-risk-accept" />
+          <span>I understand the risks of using an unofficial linked-device WhatsApp client.</span>
+        </label>
+        <button class="btn primary" id="btn-accept-risk" disabled>I understand and accept the risks</button>
+      </div>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="overview">Overview</button>
+        <button class="tab" data-tab="pairing">Pairing &amp; Catch-Up</button>
+        <button class="tab" data-tab="chats">Chats &amp; Filters</button>
+        <button class="tab" data-tab="diagnostics">Updates &amp; Diagnostics</button>
+      </nav>
+
+      <section id="panel-overview" class="panel">
+        <div class="card">
+          <h2>Connection &amp; Controls</h2>
+          <div class="grid" style="margin-bottom: 12px;">
+            <div class="metric"><div class="label">Mnevie Account</div><div class="val" id="m-auth">—</div></div>
+            <div class="metric"><div class="label">WhatsApp Account</div><div class="val" id="m-wa-account">—</div></div>
+            <div class="metric"><div class="label">Last Seen</div><div class="val" id="m-last-seen">Never</div></div>
+            <div class="metric"><div class="label">Queued Events</div><div class="val" id="m-queued">0</div></div>
+          </div>
+          <div class="row">
+            <button class="btn primary" id="btn-signin-mnevie">Sign in to Mnevie</button>
+            <button class="btn" id="btn-pause-resume">Pause Sync</button>
+            <button class="btn" id="btn-relink-overview">Relink WhatsApp</button>
+            <button class="btn" id="btn-disconnect-ask">Disconnect &amp; Unlink…</button>
+          </div>
+          <div id="disconnect-confirm-box" class="banner danger hidden" style="margin-top: 12px;">
+            <strong>Disconnect and wipe local state?</strong>
+            <div>This logs out WhatsApp on this device and permanently deletes your local credentials and queued offline events.</div>
+            <div class="banner-actions">
+              <button class="btn danger" id="btn-disconnect-confirm">Yes, Disconnect &amp; Wipe</button>
+              <button class="btn" id="btn-disconnect-cancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-pairing" class="panel hidden">
+        <div class="card">
+          <h2>Initial Sync Window (Catch-Up)</h2>
+          <p class="sub" style="margin: 0 0 10px;">Default is live messages only from connect time. Optionally catch up 1–7 days of recent history during pairing.</p>
+          <div class="row" style="margin-bottom: 8px;">
+            <label class="row" style="font-size: 13px; cursor: pointer;">
+              <input type="radio" name="sync-mode" value="live" id="radio-sync-live" checked />
+              <span>Live messages only (recommended)</span>
+            </label>
+            <label class="row" style="font-size: 13px; cursor: pointer;">
+              <input type="radio" name="sync-mode" value="backfill" id="radio-sync-backfill" />
+              <span>Catch up recent messages</span>
+            </label>
+            <select id="select-backfill-days">
+              <option value="1">1 day</option>
+              <option value="3">3 days</option>
+              <option value="7" selected>7 days</option>
+            </select>
+            <button class="btn" id="btn-save-sync-settings">Apply Window</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Pair WhatsApp Linked Device</h2>
+          <p class="sub" id="pairing-gate-note" style="margin: 0 0 10px;">Accept the account-risk disclosure above before starting pairing.</p>
+          <div class="row">
+            <button class="btn primary" id="btn-start-qr">Generate QR Code</button>
+            <button class="btn" id="btn-relink-pairing">Relink Device</button>
+          </div>
+          <div id="qr-container" class="qr-box hidden">
+            <img id="qr-image" alt="WhatsApp Pairing QR Code" />
+            <div class="sub" style="margin-top: 8px;">Scan in WhatsApp → Linked Devices → Link a Device</div>
+          </div>
+
+          <hr style="border: none; border-top: 1px solid var(--border); margin: 16px 0;" />
+
+          <div class="row">
+            <input type="tel" id="input-pairing-phone" placeholder="+15551234567" />
+            <button class="btn" id="btn-request-pairing-code">Pair with Phone Number</button>
+          </div>
+          <div id="pairing-code-container" class="hidden">
+            <div class="pairing-code" id="pairing-code-value"></div>
+            <div class="sub" style="margin-top: 4px;">Enter this code in WhatsApp → Linked Devices → Link with phone number instead.</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-chats" class="panel hidden">
+        <div class="card">
+          <h2>Chat Filters &amp; Per-Chat Attachments</h2>
+          <p class="sub" style="margin: 0 0 10px;">
+            Excluded chats never upload member lists or message bodies (only chat ID/title is synced for remote management).
+            Attachments default to <strong>OFF</strong>; enabling attachments locally also requires enabling media uploads in Web Settings.
+          </p>
+          <div class="row" style="margin-bottom: 10px;">
+            <input type="text" id="input-chat-search" placeholder="Filter chats by title or ID…" style="flex: 1; min-width: 180px;" />
+            <select id="select-local-filter-mode">
+              <option value="opt_out">Local Mode: Opt-out (sync except excluded)</option>
+              <option value="opt_in">Local Mode: Opt-in (sync only included)</option>
+            </select>
+            <button class="btn" id="btn-refresh-policy">Refresh Policy</button>
+            <button class="btn" id="btn-open-web-settings">Web Channel Settings ↗</button>
+          </div>
+          <div class="sub" id="policy-sync-meta">Server filter mode: —</div>
+          <div class="chat-list" id="chat-list"></div>
+        </div>
+      </section>
+
+      <section id="panel-diagnostics" class="panel hidden">
+        <div class="card">
+          <h2>Software Updates</h2>
+          <div class="row" style="margin-bottom: 8px;">
+            <span class="sub" id="updater-status-text">Status: idle</span>
+          </div>
+          <div class="row">
+            <button class="btn" id="btn-check-updates">Check for Updates</button>
+            <button class="btn primary hidden" id="btn-download-update">Download &amp; Install</button>
+            <button class="btn primary hidden" id="btn-quit-install-update">Quit &amp; Restart to Install</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Redacted Diagnostics Export</h2>
+          <p class="sub" style="margin: 0 0 10px;">Exports sanitized counters, installation metadata, and error codes with zero phone numbers, tokens, or message content.</p>
+          <div class="row" style="margin-bottom: 10px;">
+            <button class="btn primary" id="btn-export-diagnostics">Export Redacted Diagnostics</button>
+            <button class="btn" id="btn-copy-diagnostics" disabled>Copy JSON</button>
+          </div>
+          <div class="sub" id="diagnostics-file-path"></div>
+          <pre id="diagnostics-preview">Click "Export Redacted Diagnostics" to generate a sanitized snapshot.</pre>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>

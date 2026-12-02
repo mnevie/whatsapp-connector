@@ -57,6 +57,7 @@ export type MainToWorkerMessage =
       type: "start";
       requestId: string;
       credsJson: string | null;
+      pairingCodeMode?: boolean;
     }
   | {
       type: "stop";

@@ -21,7 +21,6 @@ import {
   type ActorParticipant,
   type AttachmentKind,
   type ConversationRef,
-  type ConversationType,
   type ConversationUpsertedEvent,
   type DeliveryMode,
   type HistoryCompletedEvent,
@@ -92,6 +91,8 @@ export interface WhatsAppMapperPolicyContext {
   excludedConversationIds?: ReadonlySet<string> | readonly string[];
   /** Optional explicit allowlist when using opt-in mode. */
   includedConversationIds?: ReadonlySet<string> | readonly string[];
+  /** Per-conversation attachment upload opt-in IDs (D15; default OFF for all chats). */
+  attachmentsEnabledConversationIds?: ReadonlySet<string> | readonly string[];
   filterMode?: "opt_out" | "opt_in";
   syncFrom?: string | null;
   lateArrivalThresholdSec?: number;
@@ -205,10 +206,37 @@ export function extractPhoneE164FromJid(jid: string): string | null {
   return E164_PHONE_REGEX.test(candidate) ? candidate : null;
 }
 
-export function resolveWhatsAppConversationType(remoteJid: string): ConversationType {
+export type WhatsAppConversationType = "direct" | "group" | "broadcast";
+
+export function resolveWhatsAppConversationType(remoteJid: string): WhatsAppConversationType {
   if (isJidNewsletter(remoteJid)) return "broadcast";
   if (isJidGroup(remoteJid)) return "group";
   return "direct";
+}
+
+function unwrapOuterWrappersExceptEdit(
+  content: WAMessageContent | null | undefined,
+): WAMessageContent | undefined {
+  let current = content ?? undefined;
+  for (let i = 0; i < 5 && current; i += 1) {
+    if (current.editedMessage || current.protocolMessage) {
+      return current;
+    }
+    const wrapper =
+      current.ephemeralMessage ??
+      current.viewOnceMessage ??
+      current.viewOnceMessageV2 ??
+      current.viewOnceMessageV2Extension ??
+      current.documentWithCaptionMessage ??
+      current.associatedChildMessage ??
+      current.groupStatusMessage ??
+      current.groupStatusMessageV2;
+    if (!wrapper?.message) {
+      break;
+    }
+    current = wrapper.message as WAMessageContent;
+  }
+  return current;
 }
 
 function getPrimaryMessageType(content: WAMessageContent | null | undefined): string | null {
@@ -478,6 +506,10 @@ export class WhatsAppToIngestMapper {
     this.policy = policy;
   }
 
+  getPolicy(): WhatsAppMapperPolicyContext {
+    return this.policy;
+  }
+
   setOwnIdentity(own: OwnIdentityInfo | null): void {
     this.ownIdentity = own;
     if (own?.id && own.lid) {
@@ -529,12 +561,25 @@ export class WhatsAppToIngestMapper {
         return true;
       }
     }
-    if (this.policy.filterMode === "opt_in") {
+    if (this.policy.filterMode === "opt_in" && this.policy.includedConversationIds !== undefined) {
       const included = this.policy.includedConversationIds;
-      if (!included) return true;
       return !(Array.isArray(included) ? included.includes(normalized) : (included as ReadonlySet<string>).has(normalized));
     }
     return false;
+  }
+
+  isConversationAttachmentsEnabled(remoteJid: string): boolean {
+    const normalized = jidNormalizedUser(remoteJid);
+    if (this.isConversationExcluded(normalized)) {
+      return false;
+    }
+    const enabled = this.policy.attachmentsEnabledConversationIds;
+    if (!enabled) {
+      return false;
+    }
+    return Array.isArray(enabled)
+      ? enabled.includes(normalized)
+      : (enabled as ReadonlySet<string>).has(normalized);
   }
 
   private buildIdentifiersForJid(jid: string): TypedIdentifier[] {
@@ -1048,10 +1093,11 @@ export class WhatsAppToIngestMapper {
       return events;
     }
 
-    // Handle unwrapped editedMessage folded by event-buffer.js or nested protocolMessage.MESSAGE_EDIT.
+    // Handle unwrapped or ephemeral/viewOnce-wrapped editedMessage folded by event-buffer.js or nested protocolMessage.MESSAGE_EDIT.
     const rawMsg = waMessage.message;
-    if (rawMsg.editedMessage?.message) {
-      const inner = normalizeMessageContent(rawMsg.editedMessage.message);
+    const maybeEditWrapper = unwrapOuterWrappersExceptEdit(rawMsg);
+    if (maybeEditWrapper?.editedMessage?.message) {
+      const inner = normalizeMessageContent(maybeEditWrapper.editedMessage.message);
       const nestedProto = inner?.protocolMessage;
       if (nestedProto) {
         const targetId = nestedProto.key?.id || messageId;
@@ -1156,23 +1202,31 @@ export class WhatsAppToIngestMapper {
       return events;
     }
 
-    // Inline protocolMessage revoke/edit if ever emitted un-transformed
+    // Inline protocolMessage revoke/edit if ever emitted un-transformed (including ephemeral-wrapped)
     if (unwrapped.protocolMessage) {
       const protoMsg = unwrapped.protocolMessage;
-      const targetId = protoMsg.key?.id;
+      const targetId = protoMsg.key?.id || messageId;
+      const editedTs = protoMsg.timestampMs
+        ? resolveOccurredAtDate(protoMsg.timestampMs, occurredAt.getTime())
+        : occurredAt;
+      const editedAtIso = editedTs.toISOString();
+      const editMode = this.resolveDeliveryMode(
+        editedTs,
+        options.mode ?? (this.syncWindow.mode === "backfill" && fromHistorySync ? "backfill" : undefined),
+      );
       if (targetId && protoMsg.editedMessage) {
         const inner = normalizeMessageContent(protoMsg.editedMessage);
         const body = extractMessageBodyContent(inner as WAMessageContent);
         if (body) {
           events.push({
-            sourceEventId: `wa_edit:${targetId}:${occurredAtIso}`,
+            sourceEventId: `wa_edit:${targetId}:${editedAtIso}`,
             targetSourceEventId: targetId,
             kind: "message.edited",
-            occurredAt: occurredAtIso,
-            mode,
+            occurredAt: editedAtIso,
+            mode: editMode,
             conversation,
-            editedAt: occurredAtIso,
-            revision: occurredAtIso,
+            editedAt: editedAtIso,
+            revision: editedAtIso,
             message: {
               transport: "whatsapp",
               contentType: body.contentType,
@@ -1189,11 +1243,11 @@ export class WhatsAppToIngestMapper {
           sourceEventId: `wa_del:${targetId}:for_everyone`,
           targetSourceEventId: targetId,
           kind: "message.deleted",
-          occurredAt: occurredAtIso,
-          mode,
+          occurredAt: editedAtIso,
+          mode: editMode,
           conversation,
           transport: "whatsapp",
-          deletedAt: occurredAtIso,
+          deletedAt: editedAtIso,
           deletionScope: "for_everyone",
         } satisfies MessageDeletedEvent);
         return events;
@@ -1247,24 +1301,48 @@ export class WhatsAppToIngestMapper {
       const mode = this.resolveDeliveryMode(occurredAt);
       const conversation = this.buildConversationRef(normalizedRemote);
 
-      // 1. Live edit via messages.update (Baileys process-message.js:364-381)
-      const editedInner = item.update?.message?.editedMessage?.message;
+      // 1. Live edit/revoke via messages.update (Baileys process-message.js:364-381, including ephemeral/viewOnce wrappers)
+      const maybeEdit = unwrapOuterWrappersExceptEdit(
+        item.update?.message as WAMessageContent | null | undefined,
+      );
+      const editedInner = maybeEdit?.editedMessage?.message;
       if (editedInner) {
         const inner = normalizeMessageContent(editedInner);
-        const unwrapped = inner?.protocolMessage?.editedMessage
-          ? normalizeMessageContent(inner.protocolMessage.editedMessage)
+        const nestedProto = inner?.protocolMessage;
+        const editedTs = nestedProto?.timestampMs
+          ? resolveOccurredAtDate(nestedProto.timestampMs, occurredAt.getTime())
+          : occurredAt;
+        const editedAtIso = editedTs.toISOString();
+        const editMode = this.resolveDeliveryMode(editedTs);
+        const effectiveTargetId = nestedProto?.key?.id || targetId;
+        if (nestedProto?.type === 0) {
+          events.push({
+            sourceEventId: `wa_del:${effectiveTargetId}:for_everyone`,
+            targetSourceEventId: effectiveTargetId,
+            kind: "message.deleted",
+            occurredAt: editedAtIso,
+            mode: editMode,
+            conversation,
+            transport: "whatsapp",
+            deletedAt: editedAtIso,
+            deletionScope: "for_everyone",
+          } satisfies MessageDeletedEvent);
+          continue;
+        }
+        const unwrapped = nestedProto?.editedMessage
+          ? normalizeMessageContent(nestedProto.editedMessage)
           : inner;
         const body = extractMessageBodyContent(unwrapped as WAMessageContent);
         if (body) {
           events.push({
-            sourceEventId: `wa_edit:${targetId}:${occurredAtIso}`,
-            targetSourceEventId: targetId,
+            sourceEventId: `wa_edit:${effectiveTargetId}:${editedAtIso}`,
+            targetSourceEventId: effectiveTargetId,
             kind: "message.edited",
-            occurredAt: occurredAtIso,
-            mode,
+            occurredAt: editedAtIso,
+            mode: editMode,
             conversation,
-            editedAt: occurredAtIso,
-            revision: occurredAtIso,
+            editedAt: editedAtIso,
+            revision: editedAtIso,
             message: {
               transport: "whatsapp",
               contentType: body.contentType,
@@ -1274,6 +1352,53 @@ export class WhatsAppToIngestMapper {
           } satisfies MessageEditedEvent);
         }
         continue;
+      }
+
+      if (maybeEdit?.protocolMessage) {
+        const protoMsg = maybeEdit.protocolMessage;
+        const editedTs = protoMsg.timestampMs
+          ? resolveOccurredAtDate(protoMsg.timestampMs, occurredAt.getTime())
+          : occurredAt;
+        const editedAtIso = editedTs.toISOString();
+        const editMode = this.resolveDeliveryMode(editedTs);
+        const effectiveTargetId = protoMsg.key?.id || targetId;
+        if (protoMsg.editedMessage) {
+          const inner = normalizeMessageContent(protoMsg.editedMessage);
+          const body = extractMessageBodyContent(inner as WAMessageContent);
+          if (body) {
+            events.push({
+              sourceEventId: `wa_edit:${effectiveTargetId}:${editedAtIso}`,
+              targetSourceEventId: effectiveTargetId,
+              kind: "message.edited",
+              occurredAt: editedAtIso,
+              mode: editMode,
+              conversation,
+              editedAt: editedAtIso,
+              revision: editedAtIso,
+              message: {
+                transport: "whatsapp",
+                contentType: body.contentType,
+                ...(body.text ? { text: body.text } : {}),
+                ...(body.attachments ? { attachments: body.attachments } : {}),
+              },
+            } satisfies MessageEditedEvent);
+          }
+          continue;
+        }
+        if (protoMsg.type === 0) {
+          events.push({
+            sourceEventId: `wa_del:${effectiveTargetId}:for_everyone`,
+            targetSourceEventId: effectiveTargetId,
+            kind: "message.deleted",
+            occurredAt: editedAtIso,
+            mode: editMode,
+            conversation,
+            transport: "whatsapp",
+            deletedAt: editedAtIso,
+            deletionScope: "for_everyone",
+          } satisfies MessageDeletedEvent);
+          continue;
+        }
       }
 
       // 2. Live revoke via messages.update (Baileys process-message.js:298-308)
