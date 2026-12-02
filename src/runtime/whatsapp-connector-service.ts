@@ -43,9 +43,13 @@ import {
   WhatsAppToIngestMapper,
   createBackfillSyncWindow,
   createLiveSyncWindow,
+  extractDownloadableMediaFromWAMessage,
+  extractDownloadableMediaFromWAMessageUpdate,
   resolveWhatsAppConversationType,
+  type DownloadableMediaDescriptor,
   type SyncWindowConfig,
 } from "../mapper/wa-to-ingest.js";
+import { resolveEventAttachments } from "../media/wa-attachment-uploader.js";
 import {
   ConnectorPrefsStore,
   OFFLINE_NUDGE_THRESHOLD_MS,
@@ -102,6 +106,7 @@ export interface WhatsAppConnectorServiceOptions {
   drainIntervalMs?: number;
   heartbeatIntervalMs?: number;
   commandPollIntervalMs?: number;
+  mediaDownloadTimeoutMs?: number;
   onQr?: (qr: string) => void;
   onRequiresReconnect?: (reason: string) => void;
   onWiped?: (params: { reason: string; takeover: boolean }) => void;
@@ -279,6 +284,8 @@ export async function startWhatsAppConnectorService(
   let lastPolicySyncAtIso: string | null = null;
   let updaterStatus: UpdaterStatusEvent = { state: "idle" };
   let windowOpener = options.onOpenControlWindow;
+  let sessionEpoch = 0;
+  let ingestChain: Promise<void> = Promise.resolve();
   const uiListeners = new Set<(state: WhatsAppControlUiState) => void>();
   const resolvedGroups = new Set<string>();
   const resolvedNewsletters = new Set<string>();
@@ -537,6 +544,7 @@ export async function startWhatsAppConnectorService(
       !runtime ||
       isEffectiveCapturePaused() ||
       stopped ||
+      wiped ||
       runtime.isWiped() ||
       store?.isClosed()
     ) {
@@ -546,6 +554,101 @@ export async function startWhatsAppConnectorService(
       runtime.enqueueEvent(evt);
     }
     emitUiState();
+  };
+
+  const enqueueOrderedTask = (
+    task: (targetEpoch: number) => Promise<void> | void,
+  ): Promise<void> => {
+    const targetEpoch = sessionEpoch;
+    const run = async (): Promise<void> => {
+      if (
+        stopped ||
+        wiped ||
+        targetEpoch !== sessionEpoch ||
+        !runtime ||
+        runtime.isWiped() ||
+        store?.isClosed()
+      ) {
+        return;
+      }
+      await task(targetEpoch);
+    };
+    const next = ingestChain.then(run, run).catch((err) => {
+      if (stopped || wiped || targetEpoch !== sessionEpoch) {
+        return;
+      }
+      lastError = sanitizeErrorCode(err);
+      options.onError?.(err);
+      emitUiState();
+    });
+    ingestChain = next;
+    return next;
+  };
+
+  const resolveAndEnqueueBatch = async (
+    events: readonly IngestEvent[],
+    descriptors: readonly DownloadableMediaDescriptor[],
+    targetEpoch: number,
+  ): Promise<void> => {
+    if (
+      stopped ||
+      wiped ||
+      targetEpoch !== sessionEpoch ||
+      !runtime ||
+      runtime.isWiped() ||
+      store?.isClosed() ||
+      events.length === 0
+    ) {
+      return;
+    }
+    if (descriptors.length === 0) {
+      enqueueEventsInOrder(events);
+      return;
+    }
+    const activeBridge = bridge;
+    const activeRuntime = runtime;
+    const activeMapper = mapper;
+    if (!activeBridge || !activeMapper) {
+      enqueueEventsInOrder(events);
+      return;
+    }
+
+    const result = await resolveEventAttachments(events, descriptors, {
+      isMapperAttachmentsEnabled: (convId) => activeMapper.isConversationAttachmentsEnabled(convId),
+      getCachedPolicy: () => activeRuntime.policySync.getCachedPolicy(),
+      shouldAllowDownloads: () =>
+        !stopped &&
+        !wiped &&
+        targetEpoch === sessionEpoch &&
+        !isEffectiveCapturePaused() &&
+        !activeRuntime.isWiped() &&
+        !activeRuntime.isAuthPaused() &&
+        !activeRuntime.updateGate.isIngestionPaused() &&
+        !store?.isClosed(),
+      isRuntimeHalted: () =>
+        stopped ||
+        wiped ||
+        targetEpoch !== sessionEpoch ||
+        activeRuntime.isWiped() ||
+        Boolean(store?.isClosed()),
+      downloadMedia: (message, dlOpts) => activeBridge.downloadMedia(message, dlOpts),
+      client: activeRuntime.client,
+      handleApiError: (err) => activeRuntime.errorHandler.handleError(err),
+      onAttachmentError: (code) => {
+        if (stopped || wiped || targetEpoch !== sessionEpoch) return;
+        lastError = code;
+        options.onError?.(Object.assign(new Error(code), { code }));
+        emitUiState();
+      },
+      fetchImpl: options.fetchImpl,
+      now,
+      downloadTimeoutMs: options.mediaDownloadTimeoutMs,
+    });
+
+    if (result.aborted || targetEpoch !== sessionEpoch) {
+      return;
+    }
+    enqueueEventsInOrder(result.events);
   };
 
   const recordDiscoveredChats = (
@@ -583,7 +686,9 @@ export async function startWhatsAppConnectorService(
               participants: meta.participantJids.map((id) => ({ id, admin: null })),
             },
           ]);
-          enqueueEventsInOrder(events);
+          await enqueueOrderedTask(() => {
+            enqueueEventsInOrder(events);
+          });
         }
       } catch {
         resolvedGroups.delete(normalized);
@@ -601,7 +706,9 @@ export async function startWhatsAppConnectorService(
             },
           ]);
           const events = mapper.mapChats([{ id: meta.jid, name: meta.name }]);
-          enqueueEventsInOrder(events);
+          await enqueueOrderedTask(() => {
+            enqueueEventsInOrder(events);
+          });
         }
       } catch {
         resolvedNewsletters.delete(normalized);
@@ -816,8 +923,11 @@ export async function startWhatsAppConnectorService(
               if (conn.own.lid && signalStore && !signalStore.isClosed()) {
                 signalStore.upsertLidPnMappings([{ pn: conn.own.id, lid: conn.own.lid }]);
               }
-              const profileEvents = mapper?.mapAccountProfile(conn.own, connectedAt) ?? [];
-              enqueueEventsInOrder(profileEvents);
+              const ownIdentity = conn.own;
+              await enqueueOrderedTask(() => {
+                const profileEvents = mapper?.mapAccountProfile(ownIdentity, connectedAt) ?? [];
+                enqueueEventsInOrder(profileEvents);
+              });
             }
             await shell.setState({
               status: isEffectiveCapturePaused() ? "paused" : "connected",
@@ -923,8 +1033,14 @@ export async function startWhatsAppConnectorService(
           }
           recordDiscoveredChats(discovered);
 
-          const events = mapper.mapHistorySet(hist);
-          enqueueEventsInOrder(events);
+          await enqueueOrderedTask(async (targetEpoch) => {
+            if (!mapper) return;
+            const events = mapper.mapHistorySet(hist);
+            const descriptors = hist.messages.flatMap((msg) =>
+              extractDownloadableMediaFromWAMessage(msg),
+            );
+            await resolveAndEnqueueBatch(events, descriptors, targetEpoch);
+          });
         },
         onMessagesUpsert: async (upsert) => {
           if (!mapper) return;
@@ -935,7 +1051,6 @@ export async function startWhatsAppConnectorService(
             title?: string | null;
             lastActivityIso?: string;
           }> = [];
-          const events: IngestEvent[] = [];
           for (const msg of upsert.messages) {
             const remoteJid = msg.key?.remoteJid;
             if (remoteJid && !isJidStatusBroadcast(remoteJid)) {
@@ -949,23 +1064,45 @@ export async function startWhatsAppConnectorService(
                 void ensureConversationMetadataEnriched(normalized);
               }
             }
-            events.push(...mapper.mapWAMessage(msg));
           }
           recordDiscoveredChats(discovered);
           prefsStore?.recordLastSeen(fallbackIso);
-          enqueueEventsInOrder(events);
+
+          await enqueueOrderedTask(async (targetEpoch) => {
+            if (!mapper) return;
+            const events: IngestEvent[] = [];
+            const descriptors: DownloadableMediaDescriptor[] = [];
+            for (const msg of upsert.messages) {
+              events.push(...mapper.mapWAMessage(msg));
+              descriptors.push(...extractDownloadableMediaFromWAMessage(msg));
+            }
+            await resolveAndEnqueueBatch(events, descriptors, targetEpoch);
+          });
         },
         onMessagesUpdate: async (updates) => {
           if (!mapper) return;
-          enqueueEventsInOrder(mapper.mapMessagesUpdate(updates));
+          await enqueueOrderedTask(async (targetEpoch) => {
+            if (!mapper) return;
+            const events = mapper.mapMessagesUpdate(updates);
+            const descriptors = updates.flatMap((u) =>
+              extractDownloadableMediaFromWAMessageUpdate(u),
+            );
+            await resolveAndEnqueueBatch(events, descriptors, targetEpoch);
+          });
         },
         onMessagesDelete: async (deletion) => {
           if (!mapper) return;
-          enqueueEventsInOrder(mapper.mapMessagesDelete(deletion));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapMessagesDelete(deletion));
+          });
         },
         onMessagesReaction: async (reactions) => {
           if (!mapper) return;
-          enqueueEventsInOrder(mapper.mapMessagesReaction(reactions));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapMessagesReaction(reactions));
+          });
         },
         onChatsUpsert: async (chats) => {
           if (!mapper) return;
@@ -987,7 +1124,10 @@ export async function startWhatsAppConnectorService(
                 };
               }),
           );
-          enqueueEventsInOrder(mapper.mapChats(chats));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapChats(chats));
+          });
         },
         onChatsUpdate: async (chats) => {
           if (!mapper) return;
@@ -1009,7 +1149,10 @@ export async function startWhatsAppConnectorService(
                 };
               }),
           );
-          enqueueEventsInOrder(mapper.mapChats(chats));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapChats(chats));
+          });
         },
         onContactsUpsert: async (contacts) => {
           if (!mapper) return;
@@ -1027,7 +1170,10 @@ export async function startWhatsAppConnectorService(
                 };
               }),
           );
-          enqueueEventsInOrder(mapper.mapContacts(contacts));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapContacts(contacts));
+          });
         },
         onContactsUpdate: async (contacts) => {
           if (!mapper) return;
@@ -1045,7 +1191,10 @@ export async function startWhatsAppConnectorService(
                 };
               }),
           );
-          enqueueEventsInOrder(mapper.mapContacts(contacts));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapContacts(contacts));
+          });
         },
         onGroupsUpsert: async (groups) => {
           if (!mapper) return;
@@ -1060,7 +1209,10 @@ export async function startWhatsAppConnectorService(
                 lastActivityIso: fallbackIso,
               })),
           );
-          enqueueEventsInOrder(mapper.mapGroups(groups));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapGroups(groups));
+          });
         },
         onGroupsUpdate: async (groups) => {
           if (!mapper) return;
@@ -1075,18 +1227,27 @@ export async function startWhatsAppConnectorService(
                 lastActivityIso: fallbackIso,
               })),
           );
-          enqueueEventsInOrder(mapper.mapGroups(groups));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapGroups(groups));
+          });
         },
         onGroupParticipantsUpdate: async (update) => {
           if (!mapper) return;
-          const evt = mapper.mapGroupParticipantsUpdate(update);
-          if (evt) {
-            enqueueEventsInOrder([evt]);
-          }
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            const evt = mapper.mapGroupParticipantsUpdate(update);
+            if (evt) {
+              enqueueEventsInOrder([evt]);
+            }
+          });
         },
         onLidMappingUpdate: async (mapping: LidPnMappingRecord) => {
           if (!mapper) return;
-          enqueueEventsInOrder(mapper.mapLidMappings([mapping]));
+          await enqueueOrderedTask(() => {
+            if (!mapper) return;
+            enqueueEventsInOrder(mapper.mapLidMappings([mapping]));
+          });
         },
         onError: (errorCode) => {
           lastError = sanitizeErrorCode(errorCode);
@@ -1098,6 +1259,8 @@ export async function startWhatsAppConnectorService(
   };
 
   const initializeSessionStoresAndRuntime = async (): Promise<void> => {
+    sessionEpoch += 1;
+    ingestChain = Promise.resolve();
     wiped = false;
     fs.mkdirSync(path.dirname(adapters.paths.dbPath), { recursive: true, mode: 0o700 });
     store = await EncryptedConnectorStore.open({
@@ -1256,6 +1419,8 @@ export async function startWhatsAppConnectorService(
       },
       onProviderUnlink: async (reason) => {
         const revoke = reason === "user_unlink" || reason === "disconnect" || reason === "purge";
+        sessionEpoch += 1;
+        ingestChain = Promise.resolve();
         baileysConnected = false;
         baileysRunning = false;
         if (bridge) {
@@ -1773,6 +1938,8 @@ export async function startWhatsAppConnectorService(
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      sessionEpoch += 1;
+      ingestChain = Promise.resolve();
       baileysConnected = false;
       baileysRunning = false;
       uiListeners.clear();

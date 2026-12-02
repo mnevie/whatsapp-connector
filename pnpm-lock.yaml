@@ -10,7 +10,7 @@ overrides:
   '@mnevie/ingestion-client': file:vendor/mnevie-ingestion-client-0.2.0.tgz
 
 patchedDependencies:
-  '@whiskeysockets/baileys@7.0.0-rc14': 1ba3d855ce37554551e19086999c331eaf3a1afbfb7c6bf645ecb4a731937de3
+  '@whiskeysockets/baileys@7.0.0-rc14': a752ccf041095a5aaf981f2ee521f138a4de1121660332b0a745e58828b7269d
 
 importers:
 
@@ -30,7 +30,7 @@ importers:
         version: file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
       '@whiskeysockets/baileys':
         specifier: 7.0.0-rc14
-        version: 7.0.0-rc14(patch_hash=1ba3d855ce37554551e19086999c331eaf3a1afbfb7c6bf645ecb4a731937de3)(sharp@0.35.6(@types/node@22.20.7))(supports-color@7.2.0)
+        version: 7.0.0-rc14(patch_hash=a752ccf041095a5aaf981f2ee521f138a4de1121660332b0a745e58828b7269d)(sharp@0.35.6(@types/node@22.20.7))(supports-color@7.2.0)
       better-sqlite3-multiple-ciphers:
         specifier: ^13.2.0
         version: 13.2.0
@@ -3156,7 +3156,7 @@ snapshots:
       loupe: 3.2.1
       tinyrainbow: 1.2.0
 
-  '@whiskeysockets/baileys@7.0.0-rc14(patch_hash=1ba3d855ce37554551e19086999c331eaf3a1afbfb7c6bf645ecb4a731937de3)(sharp@0.35.6(@types/node@22.20.7))(supports-color@7.2.0)':
+  '@whiskeysockets/baileys@7.0.0-rc14(patch_hash=a752ccf041095a5aaf981f2ee521f138a4de1121660332b0a745e58828b7269d)(sharp@0.35.6(@types/node@22.20.7))(supports-color@7.2.0)':
     dependencies:
       '@cacheable/node-cache': 1.7.6
       '@hapi/boom': 9.1.4

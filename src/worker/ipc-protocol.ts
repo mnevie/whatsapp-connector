@@ -89,6 +89,13 @@ export type MainToWorkerMessage =
       jids: string[];
     }
   | {
+      type: "download_media";
+      requestId: string;
+      message: WAMessage;
+      maxBytes: number;
+      timeoutMs?: number;
+    }
+  | {
       type: "keys_get_result";
       requestId: string;
       valuesJsonById: Record<string, string>;

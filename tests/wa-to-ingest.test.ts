@@ -13,6 +13,9 @@ import {
   WhatsAppToIngestMapper,
   createBackfillSyncWindow,
   createLiveSyncWindow,
+  extractDownloadableMediaFromWAMessage,
+  extractDownloadableMediaFromWAMessageUpdate,
+  synthesizeAttachmentFileName,
 } from "../src/mapper/wa-to-ingest.js";
 
 describe("WhatsAppToIngestMapper (schemaVersion 2.0)", () => {
@@ -792,5 +795,141 @@ describe("WhatsAppToIngestMapper (schemaVersion 2.0)", () => {
     expect(localOptInMapper.isConversationAttachmentsEnabled("15551234567@s.whatsapp.net")).toBe(true);
     expect(localOptInMapper.isConversationAttachmentsEnabled("15559998888@s.whatsapp.net")).toBe(false);
     expect(localOptInMapper.isConversationAttachmentsEnabled("120363099999999999@g.us")).toBe(false);
+  });
+
+  it("extracts downloadable media descriptors across wrappers/edits, populates directPath url, excludes contacts, and synthesizes fileNames", () => {
+    expect(
+      synthesizeAttachmentFileName({
+        kind: "image",
+        mimeType: "image/heif; charset=utf-8",
+        messageId: "MSG:1/2",
+      }),
+    ).toBe("image-MSG12.heic");
+    expect(
+      synthesizeAttachmentFileName({
+        kind: "document",
+        mimeType: "application/pdf",
+        messageId: "MSG_DOC",
+        rawFileName: "  Statement 2026.pdf  ",
+      }),
+    ).toBe("Statement 2026.pdf");
+    expect(
+      synthesizeAttachmentFileName({
+        kind: "document",
+        mimeType: "text/calendar",
+        messageId: "MSG_ICS",
+      }),
+    ).toBe("document-MSG_ICS.ics");
+
+    const directPathOnlyMsg = {
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "WRAP_IMG_1", fromMe: false },
+      message: {
+        ephemeralMessage: {
+          message: {
+            viewOnceMessageV2: {
+              message: {
+                imageMessage: {
+                  directPath: "/v/t62.7118-24/12345_enc",
+                  mediaKey: Buffer.alloc(32, 9),
+                  mimetype: "image/png",
+                  fileLength: 1024,
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const imgDescriptors = extractDownloadableMediaFromWAMessage(directPathOnlyMsg);
+    expect(imgDescriptors).toHaveLength(1);
+    expect(imgDescriptors[0]).toMatchObject({
+      conversationExternalId: "15551234567@s.whatsapp.net",
+      targetSourceEventId: "WRAP_IMG_1",
+      eventKind: "message.created",
+      kind: "image",
+      mimeType: "image/png",
+      sizeBytes: 1024,
+      hasMediaKeys: true,
+    });
+    expect(imgDescriptors[0]!.downloadableMessage?.message?.imageMessage?.url).toBe(
+      "https://mmg.whatsapp.net/v/t62.7118-24/12345_enc",
+    );
+
+    const docWithCaptionEdit = extractDownloadableMediaFromWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "WRAP_EDIT_1", fromMe: false },
+      message: {
+        protocolMessage: {
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "ORIG_DOC_1", fromMe: false },
+          type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+          editedMessage: {
+            documentWithCaptionMessage: {
+              message: {
+                documentMessage: {
+                  url: "https://mmg.whatsapp.net/doc",
+                  mediaKey: Buffer.alloc(32, 3),
+                  mimetype: "application/pdf",
+                  fileName: "edited.pdf",
+                  fileLength: 2048,
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(docWithCaptionEdit).toHaveLength(1);
+    expect(docWithCaptionEdit[0]).toMatchObject({
+      targetSourceEventId: "ORIG_DOC_1",
+      eventKind: "message.edited",
+      kind: "document",
+      fileName: "edited.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 2048,
+      hasMediaKeys: true,
+    });
+
+    const updateEdit = extractDownloadableMediaFromWAMessageUpdate({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "UPD_DOC_1", fromMe: false },
+      update: {
+        message: {
+          editedMessage: {
+            message: {
+              protocolMessage: {
+                key: { remoteJid: "15551234567@s.whatsapp.net", id: "UPD_DOC_1", fromMe: false },
+                type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+                editedMessage: {
+                  imageMessage: {
+                    url: "https://mmg.whatsapp.net/edited-img",
+                    mediaKey: Buffer.alloc(32, 4),
+                    mimetype: "image/jpeg",
+                    fileLength: 512,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(updateEdit).toHaveLength(1);
+    expect(updateEdit[0]).toMatchObject({
+      targetSourceEventId: "UPD_DOC_1",
+      eventKind: "message.edited",
+      kind: "image",
+      mimeType: "image/jpeg",
+      sizeBytes: 512,
+      hasMediaKeys: true,
+    });
+
+    const contactOnly = extractDownloadableMediaFromWAMessage({
+      key: { remoteJid: "15551234567@s.whatsapp.net", id: "CONTACT_1", fromMe: false },
+      message: {
+        contactMessage: {
+          displayName: "Pat",
+          vcard: "BEGIN:VCARD\nEND:VCARD",
+        },
+      },
+    });
+    expect(contactOnly).toEqual([]);
   });
 });
