@@ -1,0 +1,54 @@
+diff --git a/lib/Socket/chats.js b/lib/Socket/chats.js
+index 711e7f1c586cda780e1785c5a1f9d52e696e4285..5ed97f826bc542ef38a564b2c3159afe1db2e2f1 100644
+--- a/lib/Socket/chats.js
++++ b/lib/Socket/chats.js
+@@ -604,7 +604,7 @@ export const makeChatsSocket = (config) => {
+         const me = authState.creds.me;
+         const isAvailableType = type === 'available';
+         if (isAvailableType || type === 'unavailable') {
+-            if (!me.name) {
++            if (isAvailableType && !me.name) {
+                 logger.warn('no name present, ignoring presence update request...');
+                 return;
+             }
+@@ -612,10 +612,11 @@ export const makeChatsSocket = (config) => {
+             if (isAvailableType) {
+                 void sendUnifiedSession();
+             }
++            const name = me?.name ? me.name.replace(/@/g, '') : undefined;
+             await sendNode({
+                 tag: 'presence',
+                 attrs: {
+-                    name: me.name.replace(/@/g, ''),
++                    ...(name ? { name } : {}),
+                     type
+                 }
+             });
+diff --git a/lib/Socket/socket.js b/lib/Socket/socket.js
+index ae34a8f315a0b9fd101472cc69e59624c6c63861..6f5019778f56f2f01b518495d0420ab1442148cc 100644
+--- a/lib/Socket/socket.js
++++ b/lib/Socket/socket.js
+@@ -843,14 +843,16 @@ export const makeSocket = (config) => {
+     ev.on('creds.update', update => {
+         const name = update.me?.name;
+         // if name has just been received
+-        if (creds.me?.name !== name) {
++        if (name && creds.me?.name !== name) {
+             logger.debug({ name }, 'updated pushName');
+-            sendNode({
+-                tag: 'presence',
+-                attrs: { name: name }
+-            }).catch(err => {
+-                logger.warn({ trace: err.stack }, 'error in sending presence update on name change');
+-            });
++            if (config.markOnlineOnConnect) {
++                sendNode({
++                    tag: 'presence',
++                    attrs: { name: name }
++                }).catch(err => {
++                    logger.warn({ trace: err.stack }, 'error in sending presence update on name change');
++                });
++            }
+         }
+         Object.assign(creds, update);
+     });

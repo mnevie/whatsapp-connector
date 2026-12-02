@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { checkBoundaries, ROOT } from "./check-boundaries.mjs";
 
 function makeTempRepo() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-wa-boundary-"));
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-wa-boundary-"));
   fs.mkdirSync(path.join(dir, "src"), { recursive: true });
   fs.writeFileSync(
     path.join(dir, "package.json"),

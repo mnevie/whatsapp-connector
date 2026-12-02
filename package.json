@@ -27,8 +27,12 @@
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "@mnevie/connector-kit": "0.1.0",
     "@mnevie/ingestion-client": "0.2.0",
     "@mnevie/ingestion-protocol": "0.2.0",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "better-sqlite3-multiple-ciphers": "^13.2.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {

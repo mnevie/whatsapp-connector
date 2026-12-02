@@ -53,6 +53,8 @@ assert.ok(devLine, `Expected JSON smoke payload from ${entryPath}, got:\n${devSt
 const devJson = JSON.parse(devLine);
 assert.equal(devJson.ok, true);
 assert.equal(devJson.protocolVersion, "2.0");
+assert.equal(devJson.signalStoreOk, true);
+assert.equal(devJson.utilityProcessOk, true);
 console.log(`Electron dist smoke passed: ${devLine}`);
 
 const releaseSmokeDir = path.join(root, "release-smoke");
@@ -78,5 +80,7 @@ if (fs.existsSync(releaseSmokeDir)) {
   const pkgJson = JSON.parse(pkgLine);
   assert.equal(pkgJson.ok, true);
   assert.equal(pkgJson.protocolVersion, "2.0");
+  assert.equal(pkgJson.signalStoreOk, true);
+  assert.equal(pkgJson.utilityProcessOk, true);
   console.log(`Packaged Electron smoke passed (${path.relative(root, packagedBinary)}): ${pkgLine}`);
 }

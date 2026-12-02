@@ -53,6 +53,9 @@ const TEXT_EXTENSIONS = new Set([
   ".md",
   ".sh",
   ".ps1",
+  ".txt",
+  ".toml",
+  ".ini",
 ]);
 
 const FORBIDDEN_CONTENT_PATTERNS = [
@@ -70,7 +73,7 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   },
   {
     label: "RFC1918 cluster IP",
-    regex: /\b(?:10\.\d{1,3}|192\.168)\.\d{1,3}\.\d{1,3}\b/,
+    regex: /\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/,
   },
   {
     label: "Mnevie ingestion token literal",
@@ -131,19 +134,12 @@ function walkFiles(dir, root) {
   return results;
 }
 
-function findPackageJsonFiles(root) {
-  const pkgFiles = [];
-  const rootPkg = path.join(root, "package.json");
-  if (fs.existsSync(rootPkg)) pkgFiles.push(rootPkg);
-  for (const group of ["apps", "packages"]) {
-    const groupDir = path.join(root, group);
-    if (!fs.existsSync(groupDir)) continue;
-    for (const dirName of fs.readdirSync(groupDir)) {
-      const candidate = path.join(groupDir, dirName, "package.json");
-      if (fs.existsSync(candidate)) pkgFiles.push(candidate);
-    }
+function isTextScanTarget(file) {
+  const baseName = path.basename(file);
+  if (baseName.startsWith(".env")) {
+    return true;
   }
-  return pkgFiles;
+  return TEXT_EXTENSIONS.has(path.extname(file));
 }
 
 function checkPackageNameAllowed(pkgName, context, allowBaileys) {
@@ -162,7 +158,7 @@ function checkPackageNameAllowed(pkgName, context, allowBaileys) {
 export function checkBoundaries(root = ROOT, options = {}) {
   const allowBaileys = options.allowBaileys ?? ALLOW_BAILEYS;
   const files = walkFiles(root, root);
-  const packageJsonFiles = findPackageJsonFiles(root);
+  const packageJsonFiles = files.filter((file) => path.basename(file) === "package.json");
 
   for (const pkgFile of packageJsonFiles) {
     const relPkg = normalizeRel(root, pkgFile);
@@ -199,7 +195,7 @@ export function checkBoundaries(root = ROOT, options = {}) {
       }
     }
 
-    if (TEXT_EXTENSIONS.has(ext) && relFile !== "pnpm-lock.yaml") {
+    if (isTextScanTarget(file) && relFile !== "pnpm-lock.yaml") {
       textFilesChecked += 1;
       const content = fs.readFileSync(file, "utf8");
       for (const { label, regex } of FORBIDDEN_CONTENT_PATTERNS) {
