@@ -1,0 +1,119 @@
+name: Release (macOS Signed & Notarized)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build, Sign, Notarize & Publish macOS Release
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint and boundary checks
+        run: pnpm run lint
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build and run tests
+        run: pnpm run test
+
+      - name: Stage Apple notarization API key and verify signing credentials
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          test -n "${CSC_LINK}" || { echo "Missing CSC_LINK secret"; exit 1; }
+          test -n "${CSC_KEY_PASSWORD}" || { echo "Missing CSC_KEY_PASSWORD secret"; exit 1; }
+          test -n "${APPLE_API_KEY}" || { echo "Missing APPLE_API_KEY secret"; exit 1; }
+          test -n "${APPLE_API_KEY_ID}" || { echo "Missing APPLE_API_KEY_ID secret"; exit 1; }
+          test -n "${APPLE_API_ISSUER}" || { echo "Missing APPLE_API_ISSUER secret"; exit 1; }
+          printf '%s\n' "${APPLE_API_KEY}" > "${RUNNER_TEMP}/AuthKey.p8"
+          chmod 600 "${RUNNER_TEMP}/AuthKey.p8"
+          test -s "${RUNNER_TEMP}/AuthKey.p8" || { echo "Empty AuthKey.p8"; exit 1; }
+
+      - name: Build, sign & notarize macOS release artifacts
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          MNEVIE_RELEASE_PUBLISH: "0"
+        run: pnpm run package:release
+
+      - name: Verify code signature, Gatekeeper assessment & notarization staple
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(release/mac-arm64/*.app release/mac/*.app)
+          dmgs=(release/*.dmg)
+          test "${#apps[@]}" -gt 0 || { echo "No .app bundle found in release/"; ls -la release/; exit 1; }
+          test "${#dmgs[@]}" -gt 0 || { echo "No .dmg found in release/"; ls -la release/; exit 1; }
+          for app in "${apps[@]}"; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+            spctl -a -t exec -vv "$app"
+          done
+          for dmg in "${dmgs[@]}"; do
+            xcrun stapler validate "$dmg"
+          done
+          test -f release/latest-mac.yml || { echo "Missing release/latest-mac.yml"; exit 1; }
+
+      - name: Clean up notarization API key
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/AuthKey.p8"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          test -n "${RELEASE_TAG}" || { echo "Missing release tag"; exit 1; }
+          shopt -s nullglob
+          assets=(release/*.dmg release/*.dmg.blockmap release/*.zip release/*.zip.blockmap release/latest-mac.yml)
+          test "${#assets[@]}" -gt 0 || { echo "No release assets found"; exit 1; }
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${assets[@]}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${assets[@]}" \
+              --title "${RELEASE_TAG}" \
+              --notes "Signed and notarized macOS release ${RELEASE_TAG}."
+          fi
