@@ -29,6 +29,7 @@ import { createBaileysWorkerController } from "../src/worker/baileys-worker.js";
 import type { ParentPortLike, WorkerTransport } from "../src/worker/ipc-protocol.js";
 
 const tempDirs: string[] = [];
+const activeCleanups: Array<() => Promise<void> | void> = [];
 
 function createTestAdapters(
   baseDir: string,
@@ -91,7 +92,10 @@ function createPortPair(): { port: ParentPortLike; transport: WorkerTransport } 
   };
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeCleanups.length > 0) {
+    await Promise.resolve(activeCleanups.pop()!()).catch(() => {});
+  }
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -163,6 +167,10 @@ describe("WhatsAppConnectorService full runtime integration", () => {
       createWorkerTransport: () => transport,
       onRequiresReconnect: (reason) => reconnectReasons.push(reason),
     });
+    activeCleanups.push(async () => {
+      await svc.stop();
+      controller.dispose();
+    });
 
     // Risk disclosure gate MUST reject startBaileys() and requestPairingCode() before acceptance.
     await expect(svc.startBaileys()).rejects.toThrow(/risk disclosure/i);
@@ -190,7 +198,14 @@ describe("WhatsAppConnectorService full runtime integration", () => {
       ],
     });
 
-    await new Promise((r) => setTimeout(r, 40));
+    await vi.waitFor(
+      () => {
+        expect(
+          svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "LIVE_MSG_1"),
+        ).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
 
     // Drain spooled events to mock ingestion API.
     const drainRes = await svc.runtime!.drainNow();
@@ -213,17 +228,24 @@ describe("WhatsAppConnectorService full runtime integration", () => {
         },
       ],
     });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(svc.store!.getSpoolStats().count).toBeGreaterThanOrEqual(1);
+    await vi.waitFor(
+      () => {
+        expect(svc.store!.getSpoolStats().count).toBeGreaterThanOrEqual(1);
+      },
+      { timeout: 5_000 },
+    );
 
     ev.emit("connection.update", {
       connection: "close",
       lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
     });
-    await new Promise((r) => setTimeout(r, 30));
-
-    expect(reconnectReasons).toContain("whatsapp_logged_out");
-    expect(svc.shell!.getState().status).toBe("requires_reconnect");
+    await vi.waitFor(
+      () => {
+        expect(reconnectReasons).toContain("whatsapp_logged_out");
+        expect(svc.shell!.getState().status).toBe("requires_reconnect");
+      },
+      { timeout: 5_000 },
+    );
     expect(svc.store!.getInstallationMetadata()?.authState).toBe("requires_reconnect");
     expect(svc.signalStore!.loadCredsJson()).toBeNull();
     expect(svc.store!.getSpoolStats().count).toBeGreaterThanOrEqual(1);
@@ -298,15 +320,23 @@ describe("WhatsAppConnectorService full runtime integration", () => {
       commandPollIntervalMs: 60_000,
       createWorkerTransport: () => transport,
     });
+    activeCleanups.push(async () => {
+      await svc.stop();
+      controller.dispose();
+    });
 
     await svc.acceptRiskDisclosure();
     await svc.startBaileys({ pairingCodeMode: false });
 
     // Local QR data URL generation (zero remote fetches).
     ev.emit("connection.update", { qr: "2@qr-smoke-payload" });
-    await new Promise((r) => setTimeout(r, 40));
-    expect(svc.getUiState().pairingState).toBe("qr_ready");
-    expect(svc.getUiState().qrDataUrl).toMatch(/^data:image\/png;base64,/);
+    await vi.waitFor(
+      () => {
+        expect(svc.getUiState().pairingState).toBe("qr_ready");
+        expect(svc.getUiState().qrDataUrl).toMatch(/^data:image\/png;base64,/);
+      },
+      { timeout: 5_000 },
+    );
 
     // Phone pairing code switches worker into pairingCodeMode=true and normalizes digits.
     const code = await svc.requestPairingCode("+1 (555) 222-3333");
@@ -336,7 +366,14 @@ describe("WhatsAppConnectorService full runtime integration", () => {
         },
       ],
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await vi.waitFor(
+      () => {
+        expect(
+          svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "DM_MSG_1"),
+        ).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
 
     // Attachment opt-in defaults false; toggling on enables M5.3 predicate.
     expect(svc.isConversationAttachmentsEnabled("15551234567@s.whatsapp.net")).toBe(false);
@@ -467,8 +504,10 @@ describe("WhatsAppConnectorService full runtime integration", () => {
       commandPollIntervalMs: 60_000,
       createWorkerTransport: () => transport,
     });
-
-    // 426 connector_too_old pauses ingestion without wiping spool and triggers updater check.
+    activeCleanups.push(async () => {
+      await svc.stop();
+      controller.dispose();
+    });
     server.seedInstallation({
       installationId: "inst_wa_tk_1",
       provider: "whatsapp",
@@ -613,6 +652,10 @@ describe("WhatsAppConnectorService full runtime integration", () => {
       commandPollIntervalMs: 60_000,
       createWorkerTransport: () => transport,
     });
+    activeCleanups.push(async () => {
+      await svc.stop();
+      controller.dispose();
+    });
 
     await svc.acceptRiskDisclosure();
     await svc.startBaileys();
@@ -629,7 +672,14 @@ describe("WhatsAppConnectorService full runtime integration", () => {
         },
       ],
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(
+      () => {
+        expect(
+          svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "PRE_PAUSE_MSG"),
+        ).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
 
     await svc.pauseCapture();
     expect(svc.shell!.getState().status).toBe("paused");
@@ -665,10 +715,17 @@ describe("WhatsAppConnectorService full runtime integration", () => {
         },
       ],
     });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(
-      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "SRV_EXCL_PRE_1"),
-    ).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(
+          svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "SRV_EXCL_PRE_1"),
+        ).toBe(true);
+        expect(
+          svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "KEEP_OPT_IN_TARGET"),
+        ).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
 
     server.seedInstallation({
       installationId: "inst_wa_r2_1",
@@ -722,10 +779,14 @@ describe("WhatsAppConnectorService full runtime integration", () => {
         },
       ],
     });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(
-      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "OPT_IN_EXCL_PRE"),
-    ).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(
+          svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "OPT_IN_EXCL_PRE"),
+        ).toBe(true);
+      },
+      { timeout: 5_000 },
+    );
     await svc.toggleChatExcluded(keepChat, true);
     expect(
       svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "OPT_IN_EXCL_PRE"),
