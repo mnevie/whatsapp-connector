@@ -20,7 +20,11 @@ import {
   type UpdaterAdapter,
 } from "@mnevie/connector-kit/platform";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { startWhatsAppConnectorService } from "../src/runtime/whatsapp-connector-service.js";
+import {
+  createWhatsAppAutoUpdaterAdapter,
+  loadElectronAutoUpdater,
+  startWhatsAppConnectorService,
+} from "../src/runtime/whatsapp-connector-service.js";
 import { createBaileysWorkerController } from "../src/worker/baileys-worker.js";
 import type { ParentPortLike, WorkerTransport } from "../src/worker/ipc-protocol.js";
 
@@ -513,6 +517,309 @@ describe("WhatsAppConnectorService full runtime integration", () => {
     expect(nextState.takeoverDisplaced).toBe(false);
     expect(svc.runtime!.isWiped()).toBe(false);
     expect(fs.existsSync(adapters.paths.dbPath)).toBe(true);
+
+    await svc.stop();
+    controller.dispose();
+  });
+
+  it("remediates r1 findings: ESM updaterLoader fallback, post-403 refreshPolicy, paused status on drain, server/opt_in spool purge, clean post-unlink UI state, and server-paused resume", async () => {
+    const baseDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-wa-r2-regressions-"));
+    tempDirs.push(baseDir);
+
+    // 1. Verify ESM-CJS default.autoUpdater resolution in loadElectronAutoUpdater & createWhatsAppAutoUpdaterAdapter.
+    const fakeCheckForUpdates = vi.fn().mockResolvedValue({ isUpdateAvailable: false });
+    const fakeInnerUpdater = {
+      autoDownload: true,
+      allowDowngrade: true,
+      setFeedURL: vi.fn(),
+      getFeedURL: () => "https://github.com/mnevie/whatsapp-connector/releases/latest/download",
+      checkForUpdates: fakeCheckForUpdates,
+      downloadUpdate: vi.fn().mockResolvedValue([]),
+      quitAndInstall: vi.fn(),
+    };
+    const resolvedFromDefault = await loadElectronAutoUpdater(async () => ({
+      default: { autoUpdater: fakeInnerUpdater },
+    }));
+    expect(resolvedFromDefault).toBe(fakeInnerUpdater);
+    const resolvedFromNamed = await loadElectronAutoUpdater(async () => ({
+      autoUpdater: fakeInnerUpdater,
+    }));
+    expect(resolvedFromNamed).toBe(fakeInnerUpdater);
+    await expect(loadElectronAutoUpdater(async () => ({}))).rejects.toThrow(
+      /did not expose autoUpdater/i,
+    );
+
+    const adapter = createWhatsAppAutoUpdaterAdapter({
+      currentVersion: "0.1.0",
+      feedUrl: "https://github.com/mnevie/whatsapp-connector/releases/latest/download",
+      updaterLoader: () =>
+        loadElectronAutoUpdater(async () => ({
+          default: { autoUpdater: fakeInnerUpdater },
+        })),
+    });
+    await adapter.checkForUpdates();
+    expect(fakeInnerUpdater.autoDownload).toBe(false);
+    expect(fakeInnerUpdater.allowDowngrade).toBe(false);
+    expect(fakeCheckForUpdates).toHaveBeenCalledOnce();
+
+    const server = new InMemoryIngestionMockServer();
+    server.seedInstallation({
+      installationId: "inst_wa_r2_1",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    const bearer = ["test", "wa", "r2", "tok0001"].join("_");
+    server.seedToken({
+      token: bearer,
+      installationId: "inst_wa_r2_1",
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const ev = new EventEmitter();
+    const { port, transport } = createPortPair();
+    const fixedNow = Date.parse("2026-12-01T16:00:00.000Z");
+    const controller = createBaileysWorkerController(port, {
+      now: () => fixedNow,
+      socketFactory: () =>
+        ({
+          ev,
+          user: { id: "15550001111@s.whatsapp.net", name: "Pat" },
+          sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+          resyncAppState: vi.fn().mockResolvedValue(undefined),
+          end: vi.fn(),
+          logout: vi.fn().mockResolvedValue(undefined),
+        }) as unknown as WASocket,
+    });
+
+    const adapters = createTestAdapters(baseDir);
+    const svc = await startWhatsAppConnectorService({
+      adapters,
+      personalToken: bearer,
+      baseUrl: "https://ingest.mnevie.test/v1",
+      fetchImpl: (input, init) => server.handleRequest(new Request(input, init)),
+      now: () => fixedNow,
+      policyPollIntervalMs: 60_000,
+      drainIntervalMs: 60_000,
+      heartbeatIntervalMs: 60_000,
+      commandPollIntervalMs: 60_000,
+      createWorkerTransport: () => transport,
+    });
+
+    await svc.acceptRiskDisclosure();
+    await svc.startBaileys();
+    ev.emit("connection.update", { connection: "open" });
+
+    // 2. SpoolDrainer.onStatusHint("connected") MUST NOT flip paused -> connected while localCapturePaused=true.
+    ev.emit("messages.upsert", {
+      type: "notify",
+      messages: [
+        {
+          key: { remoteJid: "15551234567@s.whatsapp.net", id: "PRE_PAUSE_MSG", fromMe: false },
+          messageTimestamp: Math.floor(fixedNow / 1000) + 1,
+          message: { conversation: "Buffered before pause" },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    await svc.pauseCapture();
+    expect(svc.shell!.getState().status).toBe("paused");
+    expect(svc.shell!.getState().statusDetail).toBe("user_paused");
+
+    const drainWhilePaused = await svc.runtime!.drainNow();
+    expect(drainWhilePaused.drained).toBeGreaterThanOrEqual(1);
+    expect(svc.shell!.getState().status).toBe("paused");
+    expect(svc.shell!.getState().statusDetail).toBe("user_paused");
+
+    await svc.resumeCapture();
+    expect(svc.shell!.getState().status).toBe("connected");
+
+    // 3. Server-initiated config_changed exclusion MUST purge already-spooled events from outbound_spool.
+    const serverExclChat = "15557776666@s.whatsapp.net";
+    const keepChat = "15558889999@s.whatsapp.net";
+    ev.emit("chats.upsert", [
+      { id: serverExclChat, name: "Soon Excluded" },
+      { id: keepChat, name: "Keep Chat" },
+    ]);
+    ev.emit("messages.upsert", {
+      type: "notify",
+      messages: [
+        {
+          key: { remoteJid: serverExclChat, id: "SRV_EXCL_PRE_1", fromMe: false },
+          messageTimestamp: Math.floor(fixedNow / 1000) + 2,
+          message: { conversation: "Must be purged before drain" },
+        },
+        {
+          key: { remoteJid: keepChat, id: "KEEP_OPT_IN_TARGET", fromMe: false },
+          messageTimestamp: Math.floor(fixedNow / 1000) + 3,
+          message: { conversation: "Kept initially" },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(
+      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "SRV_EXCL_PRE_1"),
+    ).toBe(true);
+
+    server.seedInstallation({
+      installationId: "inst_wa_r2_1",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [serverExclChat],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    server.enqueueCommand("inst_wa_r2_1", "config_changed", {});
+    await svc.runtime!.pollCommandsNow();
+
+    expect(
+      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "SRV_EXCL_PRE_1"),
+    ).toBe(false);
+
+    // 4. Switching to local opt_in mode purges/scrubs already-spooled events for non-included chats.
+    await svc.setLocalFilterMode("opt_in");
+    expect(
+      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "KEEP_OPT_IN_TARGET"),
+    ).toBe(false);
+    const scrubbedKeepConv = svc.store!
+      .peekHeadSpoolEvents(50)
+      .find(
+        (r) =>
+          r.kind === "conversation.upserted" &&
+          JSON.parse(r.payloadJson).conversation?.externalId === keepChat,
+      );
+    expect(scrubbedKeepConv).toBeDefined();
+    expect(JSON.parse(scrubbedKeepConv!.payloadJson).excluded).toBe(true);
+
+    await svc.runtime!.drainNow();
+    const uploaded = server.getStoredEvents("inst_wa_r2_1");
+    expect(uploaded.some((e) => e.sourceEventId === "SRV_EXCL_PRE_1")).toBe(false);
+    expect(uploaded.some((e) => e.sourceEventId === "KEEP_OPT_IN_TARGET")).toBe(false);
+
+    // Toggle opt_in back to opt_out and include keepChat -> new message flows; then excluding in opt_in purges.
+    await svc.toggleChatExcluded(keepChat, false);
+    ev.emit("messages.upsert", {
+      type: "notify",
+      messages: [
+        {
+          key: { remoteJid: keepChat, id: "OPT_IN_EXCL_PRE", fromMe: false },
+          messageTimestamp: Math.floor(fixedNow / 1000) + 4,
+          message: { conversation: "Will be removed when excluded in opt_in" },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(
+      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "OPT_IN_EXCL_PRE"),
+    ).toBe(true);
+    await svc.toggleChatExcluded(keepChat, true);
+    expect(
+      svc.store!.peekHeadSpoolEvents(50).some((r) => r.sourceEventId === "OPT_IN_EXCL_PRE"),
+    ).toBe(false);
+    await svc.setLocalFilterMode("opt_out");
+
+    // 5. resumeCapture() preserves paused + capture_disabled when serverCapturePaused === true.
+    server.seedInstallation({
+      installationId: "inst_wa_r2_1",
+      provider: "whatsapp",
+      captureEnabled: false,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [serverExclChat],
+      attachmentsEnabledConversationIds: [],
+      status: "paused",
+    });
+    await svc.refreshPolicy();
+    expect(svc.shell!.getState().status).toBe("paused");
+    expect(svc.shell!.getState().statusDetail).toBe("capture_disabled");
+
+    await svc.pauseCapture();
+    const resumedWhileServerPaused = await svc.resumeCapture();
+    expect(resumedWhileServerPaused.shellStatus).toBe("paused");
+    expect(resumedWhileServerPaused.statusDetail).toBe("capture_disabled");
+
+    // Re-enable on server and refresh -> restores connected cleanly.
+    server.seedInstallation({
+      installationId: "inst_wa_r2_1",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [serverExclChat],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    await svc.refreshPolicy();
+    expect(svc.shell!.getState().status).toBe("connected");
+
+    // 6. refreshPolicy() after 403 stale_generation wipe MUST NOT throw database_closed.
+    server.advanceGeneration("inst_wa_r2_1");
+    const staleUi = await svc.refreshPolicy();
+    expect(staleUi.wiped).toBe(true);
+    expect(staleUi.takeoverDisplaced).toBe(true);
+    expect(staleUi.shellStatus).toBe("takeover_displaced");
+
+    // Public control methods must reject cleanly instead of throwing database_closed while wiped.
+    await expect(svc.toggleChatExcluded(keepChat, true)).rejects.toThrow(/unavailable/i);
+    await expect(svc.toggleChatAttachments(keepChat, true)).rejects.toThrow(/unavailable/i);
+    await expect(svc.setLocalFilterMode("opt_in")).rejects.toThrow(/unavailable/i);
+    await expect(svc.setSyncSettings({ mode: "live" })).rejects.toThrow(/unavailable/i);
+    await expect(svc.pauseCapture()).rejects.toThrow(/unavailable/i);
+    await expect(svc.resumeCapture()).rejects.toThrow(/unavailable/i);
+    await expect(svc.acceptRiskDisclosure()).rejects.toThrow(/active on another computer/i);
+
+    // 7. Re-initialize via takeOverHere(), then disconnectAndUnlink() -> clean post-unlink state.
+    server.seedInstallation({
+      installationId: "inst_wa_r2_1",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 2,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    server.seedToken({
+      token: bearer,
+      installationId: "inst_wa_r2_1",
+      generation: 2,
+      scopes: [...INGESTION_SCOPES],
+    });
+    await svc.takeOverHere();
+    const unlinkedUi = await svc.disconnectAndUnlink();
+    expect(unlinkedUi.wiped).toBe(true);
+    expect(unlinkedUi.takeoverDisplaced).toBe(false);
+    expect(unlinkedUi.shellStatus).toBe("disconnected");
+    expect(unlinkedUi.lastError).toBeNull();
+    expect(unlinkedUi.riskDisclosure.accepted).toBe(false);
+
+    // Calling acceptRiskDisclosure() or signInMnevie() post-unlink cleanly re-initializes without throwing.
+    const postUnlinkAccepted = await svc.acceptRiskDisclosure();
+    expect(postUnlinkAccepted.wiped).toBe(false);
+    expect(postUnlinkAccepted.riskDisclosure.accepted).toBe(true);
 
     await svc.stop();
     controller.dispose();

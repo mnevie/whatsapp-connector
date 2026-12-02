@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, ipcMain } from "electron";
@@ -17,6 +18,8 @@ import { APP_NAME } from "./index.js";
 import {
   WHATSAPP_CONNECTOR_APP_ID,
   WHATSAPP_CONNECTOR_VERSION,
+  createWhatsAppAutoUpdaterAdapter,
+  loadElectronAutoUpdater,
   startWhatsAppConnectorService,
   type WhatsAppConnectorServiceHandle,
 } from "./runtime/whatsapp-connector-service.js";
@@ -41,6 +44,7 @@ async function runWhatsAppElectronSmoke(): Promise<{
   signalStoreOk: boolean;
   utilityProcessOk: boolean;
   uiSandboxOk: boolean;
+  updaterOk: boolean;
 }> {
   const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-wa-smoke-"));
   try {
@@ -166,6 +170,7 @@ async function runWhatsAppElectronSmoke(): Promise<{
       offlineSinceIso: null,
       offlineDurationSec: 0,
       offlineNudgeActive: false,
+      wiped: false,
       takeoverDisplaced: false,
       updateRequiredMinVersion: null,
       updaterStatus: { state: "idle" },
@@ -208,6 +213,44 @@ async function runWhatsAppElectronSmoke(): Promise<{
       }
     }
 
+    // Verify ElectronAutoUpdaterAdapter resolves a valid electron-updater singleton (MacUpdater/NsisUpdater) in Electron ESM.
+    const resolvedUpdater = await loadElectronAutoUpdater();
+    assert.equal(typeof resolvedUpdater, "object");
+    assert.notEqual(resolvedUpdater, null);
+    assert.equal(typeof resolvedUpdater.checkForUpdates, "function");
+    assert.equal(typeof resolvedUpdater.downloadUpdate, "function");
+    assert.equal(typeof resolvedUpdater.quitAndInstall, "function");
+
+    const rejectServer = net.createServer((socket) => socket.destroy());
+    await new Promise<void>((resolve, reject) => {
+      rejectServer.once("error", reject);
+      rejectServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    try {
+      const addr = rejectServer.address();
+      assert.ok(addr && typeof addr !== "string", "Expected ephemeral local TCP port");
+      const testFeedUrl = `https://127.0.0.1:${addr.port}/updates`;
+      const updaterAdapter = createWhatsAppAutoUpdaterAdapter({
+        currentVersion: WHATSAPP_CONNECTOR_VERSION,
+        feedUrl: testFeedUrl,
+      });
+      resolvedUpdater.autoDownload = true;
+      try {
+        await updaterAdapter.checkForUpdates();
+      } catch (err) {
+        if (err instanceof TypeError) {
+          throw err;
+        }
+      }
+      assert.equal(resolvedUpdater.autoDownload, false);
+      assert.equal(resolvedUpdater.allowDowngrade, false);
+      if (typeof resolvedUpdater.getFeedURL === "function") {
+        assert.ok(resolvedUpdater.getFeedURL());
+      }
+    } finally {
+      await new Promise<void>((resolve) => rejectServer.close(() => resolve()));
+    }
+
     return {
       ok: true,
       app: APP_NAME,
@@ -218,6 +261,7 @@ async function runWhatsAppElectronSmoke(): Promise<{
       signalStoreOk: true,
       utilityProcessOk: true,
       uiSandboxOk: true,
+      updaterOk: true,
     };
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -225,6 +269,10 @@ async function runWhatsAppElectronSmoke(): Promise<{
 }
 
 if (process.env.MNEVIE_ELECTRON_SMOKE === "1") {
+  app.on("window-all-closed", () => {
+    // Keep smoke process alive after temporary BrowserWindow disposal until smoke checks complete.
+  });
+
   const timeout = setTimeout(() => {
     console.error("Electron smoke timed out waiting for app.whenReady() / checks");
     app.exit(1);

@@ -172,4 +172,107 @@ describe("ConnectorPrefsStore & EncryptedSignalStore spool purge", () => {
     signalStore.close();
     store.close();
   });
+
+  it("purges non-included conversations in opt_in mode and multiple excluded conversations in single transactions", async () => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-wa-optin-purge-"));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, "connector.db");
+    const secretStore = createInMemorySecretStore();
+
+    const store = await EncryptedConnectorStore.open({ dbPath, secretStore });
+    const signalStore = await EncryptedSignalStore.open({ store, secretStore });
+
+    store.enqueueSpoolEvent({
+      sourceEventId: "conv_keep",
+      kind: "conversation.upserted",
+      payloadJson: JSON.stringify({
+        sourceEventId: "conv_keep",
+        kind: "conversation.upserted",
+        occurredAt: "2026-12-01T14:00:00.000Z",
+        mode: "live",
+        conversation: {
+          externalId: "15551234567@s.whatsapp.net",
+          type: "direct",
+          title: "Allowed Chat",
+        },
+        excluded: false,
+      }),
+    });
+    store.enqueueSpoolEvent({
+      sourceEventId: "msg_keep",
+      kind: "message.created",
+      payloadJson: JSON.stringify({
+        sourceEventId: "msg_keep",
+        kind: "message.created",
+        conversation: { externalId: "15551234567@s.whatsapp.net", type: "direct" },
+      }),
+    });
+    store.enqueueSpoolEvent({
+      sourceEventId: "conv_drop",
+      kind: "conversation.upserted",
+      payloadJson: JSON.stringify({
+        sourceEventId: "conv_drop",
+        kind: "conversation.upserted",
+        occurredAt: "2026-12-01T14:00:00.000Z",
+        mode: "live",
+        conversation: {
+          externalId: "120363044444444444@g.us",
+          type: "group",
+          title: "Not Opted In Group",
+        },
+        excluded: false,
+        rosterComplete: true,
+        members: [{ externalId: "15559998888@s.whatsapp.net", identifiers: [] }],
+      }),
+    });
+    store.enqueueSpoolEvent({
+      sourceEventId: "msg_drop",
+      kind: "message.created",
+      payloadJson: JSON.stringify({
+        sourceEventId: "msg_drop",
+        kind: "message.created",
+        conversation: { externalId: "120363044444444444@g.us", type: "group" },
+      }),
+    });
+    store.enqueueSpoolEvent({
+      sourceEventId: "rx_drop",
+      kind: "reaction.set",
+      payloadJson: JSON.stringify({
+        sourceEventId: "rx_drop",
+        kind: "reaction.set",
+        conversation: { externalId: "120363044444444444@g.us", type: "group" },
+      }),
+    });
+
+    const optInPurge = signalStore.purgeNonIncludedConversationsFromSpool([
+      "15551234567@s.whatsapp.net",
+    ]);
+    expect(optInPurge).toEqual({ deletedEvents: 2, scrubbedConversations: 1 });
+
+    // Re-running on already-scrubbed rows is idempotent.
+    expect(
+      signalStore.purgeNonIncludedConversationsFromSpool(["15551234567@s.whatsapp.net"]),
+    ).toEqual({ deletedEvents: 0, scrubbedConversations: 0 });
+
+    const remaining = store.peekHeadSpoolEvents(10);
+    expect(remaining.map((r) => r.sourceEventId)).toEqual(["conv_keep", "msg_keep", "conv_drop"]);
+    const scrubbedDrop = JSON.parse(remaining[2]!.payloadJson) as Record<string, unknown>;
+    expect(scrubbedDrop.excluded).toBe(true);
+    expect("members" in scrubbedDrop).toBe(false);
+    expect("rosterComplete" in scrubbedDrop).toBe(false);
+
+    // Multi-ID excluded purge also purges allowed chat when excluded.
+    const multiPurge = signalStore.purgeExcludedConversationsFromSpool([
+      "15551234567@s.whatsapp.net",
+      "120363044444444444@g.us",
+    ]);
+    expect(multiPurge).toEqual({ deletedEvents: 1, scrubbedConversations: 1 });
+    expect(store.peekHeadSpoolEvents(10).map((r) => r.sourceEventId)).toEqual([
+      "conv_keep",
+      "conv_drop",
+    ]);
+
+    signalStore.close();
+    store.close();
+  });
 });

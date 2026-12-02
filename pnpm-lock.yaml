@@ -34,6 +34,9 @@ importers:
       better-sqlite3-multiple-ciphers:
         specifier: ^13.2.0
         version: 13.2.0
+      electron-updater:
+        specifier: ^6.8.11
+        version: 6.8.11(supports-color@7.2.0)
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4

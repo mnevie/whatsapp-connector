@@ -19,11 +19,13 @@ import {
   type SanitizedDiagnosticsSnapshot,
 } from "@mnevie/connector-kit/diagnostics";
 import {
+  ElectronAutoUpdaterAdapter,
   createElectronPlatformAdapters,
   getPlatformInfo,
   getPlatformKind,
   isElectronRuntime,
   whenElectronReady,
+  type ElectronUpdaterLike,
   type PlatformAdapters,
   type SecretStore,
   type TrayMenuItem,
@@ -165,6 +167,36 @@ function resolveUpdateFeedUrl(explicit?: string): string {
   return parsed.toString();
 }
 
+export async function loadElectronAutoUpdater(
+  importer: () => Promise<unknown> = () => import("electron-updater"),
+): Promise<ElectronUpdaterLike> {
+  const mod = (await importer()) as {
+    autoUpdater?: ElectronUpdaterLike;
+    default?: { autoUpdater?: ElectronUpdaterLike };
+  };
+  const updater = mod.autoUpdater ?? mod.default?.autoUpdater;
+  if (!updater) {
+    throw new Error("electron-updater module did not expose autoUpdater.");
+  }
+  return updater;
+}
+
+export function createWhatsAppAutoUpdaterAdapter(options: {
+  currentVersion: string;
+  feedUrl?: string;
+  expectedPublishers?: readonly string[];
+  expectedTeamIds?: readonly string[];
+  updaterLoader?: () => Promise<ElectronUpdaterLike>;
+}): ElectronAutoUpdaterAdapter {
+  return new ElectronAutoUpdaterAdapter({
+    currentVersion: options.currentVersion,
+    feedUrl: options.feedUrl,
+    expectedPublishers: options.expectedPublishers,
+    expectedTeamIds: options.expectedTeamIds,
+    updaterLoader: options.updaterLoader ?? loadElectronAutoUpdater,
+  });
+}
+
 function decodeNumericTimestampIso(rawTs: unknown, fallbackIso: string): string {
   let num: number | undefined;
   if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
@@ -207,18 +239,21 @@ export async function startWhatsAppConnectorService(
   const resolvedTrayIconPath = options.trayIconPath ?? resolveDefaultTrayIconPath();
   const resolvedUpdateFeedUrl = resolveUpdateFeedUrl(options.updateFeedUrl);
 
-  const adapters =
-    options.adapters ??
-    createElectronPlatformAdapters({
+  const adapters: PlatformAdapters = options.adapters ?? {
+    ...createElectronPlatformAdapters({
       appSubdir: "whatsapp-connector",
       userDataDir: options.userDataDir,
       clientVersion,
       trayIconPath: resolvedTrayIconPath,
       trayTooltip: appName,
-      updateFeedUrl: resolvedUpdateFeedUrl,
-      expectedUpdatePublishers: options.expectedUpdatePublishers,
-      expectedUpdateTeamIds: options.expectedUpdateTeamIds,
-    });
+    }),
+    updater: createWhatsAppAutoUpdaterAdapter({
+      currentVersion: clientVersion,
+      feedUrl: resolvedUpdateFeedUrl,
+      expectedPublishers: options.expectedUpdatePublishers,
+      expectedTeamIds: options.expectedUpdateTeamIds,
+    }),
+  };
   const secretStore = options.secretStore ?? adapters.secretStore;
 
   let store: EncryptedConnectorStore | null = null;
@@ -232,6 +267,7 @@ export async function startWhatsAppConnectorService(
   let localCapturePaused = false;
   let serverCapturePaused = false;
   let stopped = false;
+  let wiped = false;
   let baileysRunning = false;
   let baileysConnected = false;
   let currentPairingCodeMode = false;
@@ -313,25 +349,29 @@ export async function startWhatsAppConnectorService(
 
   const buildUiState = (): WhatsAppControlUiState => {
     const shellState = shell.getState();
-    const storeOpen = Boolean(store && !store.isClosed());
+    const storeOpen = Boolean(store && !store.isClosed() && !wiped);
+    const isWiped = wiped || Boolean(runtime?.isWiped()) || !storeOpen;
     const meta = storeOpen ? store!.getInstallationMetadata() : null;
     const cachedPolicyRecord = storeOpen ? store!.getPolicyCache() : null;
     const serverPolicy = cachedPolicyRecord?.policy ?? null;
-    const riskDisclosure = prefsStore
-      ? prefsStore.getRiskDisclosure()
-      : { accepted: false, version: "2026-12-01", acceptedAtIso: null };
-    const syncSettings = prefsStore
-      ? prefsStore.getSyncSettings()
-      : { mode: "live" as const, backfillDays: 7, localCapturePaused };
-    const localPolicy = prefsStore
-      ? prefsStore.getLocalFilterPolicy()
-      : {
-          filterMode: "opt_out" as const,
-          excludedIds: [],
-          includedIds: [],
-          attachmentsEnabledIds: [],
-          attachmentsDisabledIds: [],
-        };
+    const riskDisclosure =
+      storeOpen && prefsStore
+        ? prefsStore.getRiskDisclosure()
+        : { accepted: false, version: "2026-12-01", acceptedAtIso: null };
+    const syncSettings =
+      storeOpen && prefsStore
+        ? prefsStore.getSyncSettings()
+        : { mode: "live" as const, backfillDays: 7, localCapturePaused };
+    const localPolicy =
+      storeOpen && prefsStore
+        ? prefsStore.getLocalFilterPolicy()
+        : {
+            filterMode: "opt_out" as const,
+            excludedIds: [],
+            includedIds: [],
+            attachmentsEnabledIds: [],
+            attachmentsDisabledIds: [],
+          };
 
     const serverExcludedSet = new Set(
       (serverPolicy?.excludedConversationIds ?? []).map((id) => jidNormalizedUser(id)),
@@ -344,7 +384,8 @@ export async function startWhatsAppConnectorService(
     const localAttachOnSet = new Set(localPolicy.attachmentsEnabledIds);
     const localAttachOffSet = new Set(localPolicy.attachmentsDisabledIds);
 
-    const catalog: ChatCatalogEntry[] = prefsStore ? prefsStore.listChatCatalog() : [];
+    const catalog: ChatCatalogEntry[] =
+      storeOpen && prefsStore ? prefsStore.listChatCatalog() : [];
     const chats: ChatListItemView[] = catalog.map((entry) => {
       const serverExcluded = serverExcludedSet.has(entry.externalId);
       const localExcluded =
@@ -403,6 +444,7 @@ export async function startWhatsAppConnectorService(
       offlineSinceIso: offline.offlineSinceIso,
       offlineDurationSec: offline.offlineDurationSec,
       offlineNudgeActive: offline.offlineNudgeActive,
+      wiped: isWiped,
       takeoverDisplaced,
       updateRequiredMinVersion:
         updateGateState?.requiredMinClientVersion ?? shellState.requiredMinClientVersion ?? null,
@@ -427,7 +469,7 @@ export async function startWhatsAppConnectorService(
   };
 
   const syncPolicyContext = (policy: InstallationPolicyResponse | null): void => {
-    if (!mapper) return;
+    if (!mapper || wiped || !store || store.isClosed()) return;
     const localPolicy = prefsStore?.getLocalFilterPolicy();
     const excluded = new Set<string>();
     for (const id of policy?.excludedConversationIds ?? []) {
@@ -466,6 +508,15 @@ export async function startWhatsAppConnectorService(
       syncFrom: policy?.syncFrom ?? null,
       lateArrivalThresholdSec: policy?.lateArrivalThresholdSec,
     });
+
+    if (!wiped && signalStore && !signalStore.isClosed() && !runtime?.isWiped()) {
+      if (excluded.size > 0) {
+        signalStore.purgeExcludedConversationsFromSpool(excluded);
+      }
+      if (effectiveLocalMode === "opt_in") {
+        signalStore.purgeNonIncludedConversationsFromSpool(localPolicy?.includedIds ?? []);
+      }
+    }
   };
 
   const applySyncWindowFromPrefs = (): void => {
@@ -1047,12 +1098,23 @@ export async function startWhatsAppConnectorService(
   };
 
   const initializeSessionStoresAndRuntime = async (): Promise<void> => {
+    wiped = false;
     fs.mkdirSync(path.dirname(adapters.paths.dbPath), { recursive: true, mode: 0o700 });
     store = await EncryptedConnectorStore.open({
       dbPath: adapters.paths.dbPath,
       secretStore,
       now,
     });
+    const openedStore = store;
+    const originalSetPolicyCache = openedStore.setPolicyCache.bind(openedStore);
+    openedStore.setPolicyCache = (etag, policy) => {
+      originalSetPolicyCache(etag, policy);
+      if (!wiped && !stopped && !openedStore.isClosed()) {
+        lastPolicySyncAtIso = new Date(now()).toISOString();
+        syncPolicyContext(policy);
+        emitUiState();
+      }
+    };
 
     signalStore = await EncryptedSignalStore.open({
       store,
@@ -1122,6 +1184,25 @@ export async function startWhatsAppConnectorService(
     });
     syncPolicyContext(store.getPolicyCache()?.policy ?? null);
 
+    const runtimeShell: ConnectorShell = {
+      start: () => shell.start(),
+      getState: () => shell.getState(),
+      showStatusPopover: () => shell.showStatusPopover(),
+      hideStatusPopover: () => shell.hideStatusPopover(),
+      refreshMenu: () => shell.refreshMenu(),
+      dispose: () => shell.dispose(),
+      setState: async (partial) => {
+        if (isEffectiveCapturePaused() && partial.status === "connected") {
+          return await shell.setState({
+            ...partial,
+            status: "paused",
+            statusDetail: serverCapturePaused ? "capture_disabled" : "user_paused",
+          });
+        }
+        return await shell.setState(partial);
+      },
+    };
+
     runtime = new ConnectorLifecycleRuntime({
       appId,
       clientVersion,
@@ -1129,7 +1210,7 @@ export async function startWhatsAppConnectorService(
       store,
       tokenProvider,
       updater: adapters.updater,
-      shell,
+      shell: runtimeShell,
       fetchImpl: options.fetchImpl,
       now,
       policyPollIntervalMs: options.policyPollIntervalMs,
@@ -1144,10 +1225,25 @@ export async function startWhatsAppConnectorService(
         serverCapturePaused = false;
         if (localCapturePaused) {
           await shell.setState({ status: "paused", statusDetail: "user_paused" });
+        } else if (
+          !wiped &&
+          !runtime?.isWiped() &&
+          !runtime?.isAuthPaused() &&
+          !runtime?.updateGate.isIngestionPaused()
+        ) {
+          const nextStatus: ConnectorShellStatus = baileysConnected
+            ? "connected"
+            : baileysRunning
+              ? "reconnecting"
+              : store?.getInstallationMetadata()?.authState === "requires_reconnect"
+                ? "requires_reconnect"
+                : "connected";
+          await shell.setState({ status: nextStatus, statusDetail: undefined });
         }
         emitUiState();
       },
       onConfigChanged: async (policy) => {
+        if (wiped || !store || store.isClosed()) return;
         lastPolicySyncAtIso = new Date(now()).toISOString();
         syncPolicyContext(policy);
         emitUiState();
@@ -1176,11 +1272,18 @@ export async function startWhatsAppConnectorService(
         }
       },
       onWiped: async (params) => {
+        wiped = true;
+        localCapturePaused = false;
+        serverCapturePaused = false;
         takeoverDisplaced = params.takeover;
         qrDataUrl = null;
         pairingCode = null;
         pairingState = "idle";
-        lastError = params.takeover ? "Active on another computer" : params.reason;
+        lastError = params.takeover
+          ? "Active on another computer"
+          : params.reason === "user_unlink"
+            ? null
+            : params.reason;
         options.onWiped?.(params);
         emitUiState();
       },
@@ -1195,10 +1298,15 @@ export async function startWhatsAppConnectorService(
 
     if (options.personalToken || (await tokenProvider.getStatus()) === "authenticated") {
       await runtime.start();
-      lastPolicySyncAtIso = new Date(now()).toISOString();
-      syncPolicyContext(store.getPolicyCache()?.policy ?? null);
-      if (localCapturePaused) {
-        await shell.setState({ status: "paused", statusDetail: "user_paused" });
+      if (!wiped && !runtime.isWiped() && !store.isClosed()) {
+        lastPolicySyncAtIso = new Date(now()).toISOString();
+        syncPolicyContext(store.getPolicyCache()?.policy ?? null);
+        if (isEffectiveCapturePaused()) {
+          await shell.setState({
+            status: "paused",
+            statusDetail: serverCapturePaused ? "capture_disabled" : "user_paused",
+          });
+        }
       }
     }
   };
@@ -1215,7 +1323,16 @@ export async function startWhatsAppConnectorService(
 
   const startBaileys = async (startOpts?: { pairingCodeMode?: boolean }): Promise<void> => {
     ensureRiskDisclosureAccepted();
-    if (!bridge || !signalStore || signalStore.isClosed() || runtime?.isWiped()) {
+    if (
+      stopped ||
+      wiped ||
+      !bridge ||
+      !store ||
+      store.isClosed() ||
+      !signalStore ||
+      signalStore.isClosed() ||
+      runtime?.isWiped()
+    ) {
       throw new Error("WhatsApp connector service is stopped or wiped.");
     }
     currentPairingCodeMode = startOpts?.pairingCodeMode ?? false;
@@ -1231,7 +1348,16 @@ export async function startWhatsAppConnectorService(
 
   const requestPairingCode = async (phoneNumber: string): Promise<string> => {
     ensureRiskDisclosureAccepted();
-    if (!bridge || !signalStore || signalStore.isClosed() || runtime?.isWiped()) {
+    if (
+      stopped ||
+      wiped ||
+      !bridge ||
+      !store ||
+      store.isClosed() ||
+      !signalStore ||
+      signalStore.isClosed() ||
+      runtime?.isWiped()
+    ) {
       throw new Error("Baileys worker bridge is not initialized.");
     }
     const digits = phoneNumber.replace(/\D/g, "");
@@ -1255,7 +1381,16 @@ export async function startWhatsAppConnectorService(
 
   const relinkWhatsApp = async (relinkOpts?: { pairingCodeMode?: boolean }): Promise<void> => {
     ensureRiskDisclosureAccepted();
-    if (!bridge || !signalStore || signalStore.isClosed() || !store || store.isClosed()) {
+    if (
+      stopped ||
+      wiped ||
+      !bridge ||
+      !signalStore ||
+      signalStore.isClosed() ||
+      !store ||
+      store.isClosed() ||
+      runtime?.isWiped()
+    ) {
       throw new Error("WhatsApp connector service is stopped or wiped.");
     }
     if (baileysRunning) {
@@ -1277,7 +1412,16 @@ export async function startWhatsAppConnectorService(
   };
 
   const acceptRiskDisclosure = async (): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed()) {
+    if (stopped) {
+      throw new Error("WhatsApp connector service is stopped.");
+    }
+    if (takeoverDisplaced) {
+      throw new Error("Installation is active on another computer. Take over here first.");
+    }
+    if (wiped || !prefsStore || !store || store.isClosed() || runtime?.isWiped()) {
+      await initializeSessionStoresAndRuntime();
+    }
+    if (wiped || !prefsStore || !store || store.isClosed() || runtime?.isWiped()) {
       throw new Error("Preferences store is unavailable.");
     }
     prefsStore.acceptRiskDisclosure();
@@ -1286,7 +1430,7 @@ export async function startWhatsAppConnectorService(
   };
 
   const signInMnevie = async (): Promise<WhatsAppControlUiState> => {
-    if (!runtime || runtime.isWiped() || !store || store.isClosed()) {
+    if (wiped || !runtime || runtime.isWiped() || !store || store.isClosed()) {
       return await takeOverHere();
     }
     if (tokenProvider instanceof OAuthPkceTokenProvider) {
@@ -1304,25 +1448,31 @@ export async function startWhatsAppConnectorService(
     } else {
       await runtime.start();
     }
-    lastPolicySyncAtIso = new Date(now()).toISOString();
-    syncPolicyContext(store.getPolicyCache()?.policy ?? null);
-    if (localCapturePaused) {
-      await shell.setState({ status: "paused", statusDetail: "user_paused" });
+    if (!wiped && !runtime.isWiped() && !store.isClosed()) {
+      lastPolicySyncAtIso = new Date(now()).toISOString();
+      syncPolicyContext(store.getPolicyCache()?.policy ?? null);
+      if (isEffectiveCapturePaused()) {
+        await shell.setState({
+          status: "paused",
+          statusDetail: serverCapturePaused ? "capture_disabled" : "user_paused",
+        });
+      }
     }
     emitUiState();
     return buildUiState();
   };
 
   const takeOverHere = async (): Promise<WhatsAppControlUiState> => {
-    if (runtime && !runtime.isWiped() && !store?.isClosed()) {
+    if (!wiped && runtime && !runtime.isWiped() && !store?.isClosed()) {
       return await signInMnevie();
     }
+    wiped = false;
     takeoverDisplaced = false;
     await initializeSessionStoresAndRuntime();
     if (tokenProvider instanceof OAuthPkceTokenProvider) {
       await tokenProvider.signIn();
     }
-    if (store && !store.isClosed()) {
+    if (!wiped && store && !store.isClosed()) {
       const meta = store.getInstallationMetadata();
       if (meta) {
         store.upsertInstallationMetadata({
@@ -1331,9 +1481,13 @@ export async function startWhatsAppConnectorService(
         });
       }
     }
-    await runtime!.start();
-    lastPolicySyncAtIso = new Date(now()).toISOString();
-    syncPolicyContext(store?.getPolicyCache()?.policy ?? null);
+    if (!wiped && runtime && !runtime.isWiped()) {
+      await runtime.start();
+      if (!wiped && !runtime.isWiped() && store && !store.isClosed()) {
+        lastPolicySyncAtIso = new Date(now()).toISOString();
+        syncPolicyContext(store.getPolicyCache()?.policy ?? null);
+      }
+    }
     emitUiState();
     return buildUiState();
   };
@@ -1342,7 +1496,7 @@ export async function startWhatsAppConnectorService(
     mode: "live" | "backfill";
     backfillDays?: number;
   }): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed()) {
+    if (wiped || !prefsStore || !store || store.isClosed() || runtime?.isWiped()) {
       throw new Error("Preferences store is unavailable.");
     }
     prefsStore.setSyncSettings({
@@ -1357,7 +1511,15 @@ export async function startWhatsAppConnectorService(
   const setLocalFilterMode = async (
     filterMode: "opt_out" | "opt_in",
   ): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed()) {
+    if (
+      wiped ||
+      !prefsStore ||
+      !store ||
+      store.isClosed() ||
+      !signalStore ||
+      signalStore.isClosed() ||
+      runtime?.isWiped()
+    ) {
       throw new Error("Preferences store is unavailable.");
     }
     prefsStore.setLocalFilterMode(filterMode);
@@ -1370,7 +1532,15 @@ export async function startWhatsAppConnectorService(
     externalId: string,
     excluded: boolean,
   ): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed() || !signalStore || signalStore.isClosed()) {
+    if (
+      wiped ||
+      !prefsStore ||
+      !store ||
+      store.isClosed() ||
+      !signalStore ||
+      signalStore.isClosed() ||
+      runtime?.isWiped()
+    ) {
       throw new Error("Store is unavailable.");
     }
     const normalizedId = jidNormalizedUser(externalId);
@@ -1396,7 +1566,7 @@ export async function startWhatsAppConnectorService(
         },
         excluded: true,
       };
-      if (runtime && !stopped && !runtime.isWiped() && !store.isClosed()) {
+      if (runtime && !stopped && !wiped && !runtime.isWiped() && !store.isClosed()) {
         runtime.enqueueEvent(excludedEvent);
       }
     } else if (mapper) {
@@ -1416,7 +1586,7 @@ export async function startWhatsAppConnectorService(
     externalId: string,
     enabled: boolean,
   ): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed()) {
+    if (wiped || !prefsStore || !store || store.isClosed() || runtime?.isWiped()) {
       throw new Error("Store is unavailable.");
     }
     const normalizedId = jidNormalizedUser(externalId);
@@ -1430,13 +1600,16 @@ export async function startWhatsAppConnectorService(
   };
 
   const pauseCapture = async (): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed()) {
+    if (wiped || !prefsStore || !store || store.isClosed() || runtime?.isWiped()) {
       throw new Error("Store is unavailable.");
     }
     localCapturePaused = true;
     prefsStore.setSyncSettings({ localCapturePaused: true });
-    await shell.setState({ status: "paused", statusDetail: "user_paused" });
-    if (runtime && !runtime.isWiped()) {
+    await shell.setState({
+      status: "paused",
+      statusDetail: serverCapturePaused ? "capture_disabled" : "user_paused",
+    });
+    if (runtime && !wiped && !runtime.isWiped()) {
       await runtime.heartbeatLoop.sendHeartbeatNow("paused", "user_paused").catch(() => {});
     }
     emitUiState();
@@ -1444,38 +1617,62 @@ export async function startWhatsAppConnectorService(
   };
 
   const resumeCapture = async (): Promise<WhatsAppControlUiState> => {
-    if (!prefsStore || !store || store.isClosed()) {
+    if (wiped || !prefsStore || !store || store.isClosed() || runtime?.isWiped()) {
       throw new Error("Store is unavailable.");
     }
     localCapturePaused = false;
     prefsStore.setSyncSettings({ localCapturePaused: false });
-    const nextStatus: ConnectorShellStatus = baileysConnected
+    const baseStatus: ConnectorShellStatus = baileysConnected
       ? "connected"
       : baileysRunning
         ? "reconnecting"
         : store.getInstallationMetadata()?.authState === "requires_reconnect"
           ? "requires_reconnect"
           : "connected";
-    await shell.setState({ status: nextStatus, statusDetail: undefined });
-    if (runtime && !runtime.isWiped()) {
-      await runtime.drainNow().catch(() => {});
-      await runtime.heartbeatLoop
-        .sendHeartbeatNow(
-          nextStatus === "requires_reconnect" ? "requires_reconnect" : "connected",
-        )
-        .catch(() => {});
+    const updateBlocked = Boolean(runtime?.updateGate.isIngestionPaused());
+    const nextStatus: ConnectorShellStatus = updateBlocked
+      ? "update_required"
+      : isEffectiveCapturePaused()
+        ? "paused"
+        : baseStatus;
+    const nextStatusDetail =
+      nextStatus === "update_required"
+        ? "connector_too_old"
+        : nextStatus === "paused" && serverCapturePaused
+          ? "capture_disabled"
+          : undefined;
+    await shell.setState({ status: nextStatus, statusDetail: nextStatusDetail });
+    if (runtime && !wiped && !runtime.isWiped() && !store.isClosed()) {
+      if (!isEffectiveCapturePaused() && !updateBlocked) {
+        await runtime.drainNow().catch(() => {});
+      }
+      if (!wiped && !runtime.isWiped() && !store.isClosed()) {
+        await runtime.heartbeatLoop
+          .sendHeartbeatNow(
+            nextStatus === "update_required" || nextStatus === "paused"
+              ? "paused"
+              : nextStatus === "requires_reconnect"
+                ? "requires_reconnect"
+                : "connected",
+            nextStatus === "paused" && serverCapturePaused ? "capture_disabled" : undefined,
+          )
+          .catch(() => {});
+      }
     }
     emitUiState();
     return buildUiState();
   };
 
   const refreshPolicy = async (): Promise<WhatsAppControlUiState> => {
-    if (!runtime || runtime.isWiped()) {
-      throw new Error("Runtime is unavailable.");
+    if (wiped || !runtime || runtime.isWiped() || !store || store.isClosed()) {
+      return buildUiState();
     }
     const res = await runtime.syncPolicyNow();
+    if (res.halted || wiped || runtime.isWiped() || !store || store.isClosed()) {
+      return buildUiState();
+    }
     lastPolicySyncAtIso = new Date(now()).toISOString();
-    syncPolicyContext(res.policy ?? store?.getPolicyCache()?.policy ?? null);
+    syncPolicyContext(res.policy ?? store.getPolicyCache()?.policy ?? null);
     emitUiState();
     return buildUiState();
   };

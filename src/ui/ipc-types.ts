@@ -56,6 +56,7 @@ export interface WhatsAppControlUiState {
   offlineSinceIso: string | null;
   offlineDurationSec: number;
   offlineNudgeActive: boolean;
+  wiped: boolean;
   takeoverDisplaced: boolean;
   updateRequiredMinVersion: string | null;
   updaterStatus: UpdaterStatusEvent;

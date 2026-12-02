@@ -466,8 +466,59 @@ export class EncryptedSignalStore {
     deletedEvents: number;
     scrubbedConversations: number;
   } {
+    return this.purgeExcludedConversationsFromSpool([conversationExternalId]);
+  }
+
+  /**
+   * Atomically purges unsent message.* / reaction.set events for all listed excluded
+   * conversations and scrubs any queued `conversation.upserted` rows to metadata-only
+   * `{ externalId, type, title?, excluded: true }` inside a single SQLite transaction.
+   */
+  purgeExcludedConversationsFromSpool(conversationExternalIds: Iterable<string>): {
+    deletedEvents: number;
+    scrubbedConversations: number;
+  } {
+    const excludedSet = new Set<string>();
+    for (const id of conversationExternalIds) {
+      const trimmed = id.trim();
+      if (!trimmed) continue;
+      const normalized = jidNormalizedUser(trimmed);
+      if (normalized) {
+        excludedSet.add(normalized);
+      }
+    }
+    if (excludedSet.size === 0) {
+      return { deletedEvents: 0, scrubbedConversations: 0 };
+    }
+    return this.purgeSpoolWhere((convId) => excludedSet.has(convId));
+  }
+
+  /**
+   * Atomically purges unsent message.* / reaction.set events for any conversation NOT in
+   * `includedConversationIds` (used when switching to or modifying local `opt_in` mode)
+   * and scrubs their queued `conversation.upserted` rows to metadata-only.
+   */
+  purgeNonIncludedConversationsFromSpool(includedConversationIds: Iterable<string>): {
+    deletedEvents: number;
+    scrubbedConversations: number;
+  } {
+    const includedSet = new Set<string>();
+    for (const id of includedConversationIds) {
+      const trimmed = id.trim();
+      if (!trimmed) continue;
+      const normalized = jidNormalizedUser(trimmed);
+      if (normalized) {
+        includedSet.add(normalized);
+      }
+    }
+    return this.purgeSpoolWhere((convId) => !includedSet.has(convId));
+  }
+
+  private purgeSpoolWhere(shouldPurge: (normalizedConvId: string) => boolean): {
+    deletedEvents: number;
+    scrubbedConversations: number;
+  } {
     const db = this.requireDb();
-    const targetId = jidNormalizedUser(conversationExternalId);
     const tx = db.transaction(() => {
       const rows = db
         .prepare("SELECT seq, kind, payload_json FROM outbound_spool ORDER BY seq ASC")
@@ -490,11 +541,20 @@ export class EncryptedSignalStore {
         }
         const conv = parsed.conversation as Record<string, unknown> | undefined;
         const convId = typeof conv?.externalId === "string" ? jidNormalizedUser(conv.externalId) : null;
-        if (convId !== targetId) {
+        if (!convId || !shouldPurge(convId)) {
           continue;
         }
 
         if (row.kind === "conversation.upserted") {
+          const alreadyScrubbed =
+            parsed.excluded === true &&
+            !("members" in parsed) &&
+            !("membersAdded" in parsed) &&
+            !("membersRemoved" in parsed) &&
+            !("rosterComplete" in parsed);
+          if (alreadyScrubbed) {
+            continue;
+          }
           const title = typeof conv?.title === "string" && conv.title.trim() ? conv.title : undefined;
           const scrubbed = {
             sourceEventId: parsed.sourceEventId,
@@ -502,7 +562,7 @@ export class EncryptedSignalStore {
             occurredAt: parsed.occurredAt,
             mode: parsed.mode,
             conversation: {
-              externalId: targetId,
+              externalId: convId,
               type: conv?.type,
               ...(title ? { title } : {}),
             },

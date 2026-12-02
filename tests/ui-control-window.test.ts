@@ -49,6 +49,7 @@ function makeStubUiState(): WhatsAppControlUiState {
     offlineSinceIso: null,
     offlineDurationSec: 0,
     offlineNudgeActive: false,
+    wiped: false,
     takeoverDisplaced: false,
     updateRequiredMinVersion: null,
     updaterStatus: { state: "idle" },

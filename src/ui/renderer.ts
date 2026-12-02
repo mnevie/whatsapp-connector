@@ -161,7 +161,15 @@ function renderState(state: WhatsAppControlUiState): void {
   }
 
   const riskAccepted = state.riskDisclosure.accepted;
-  byId("risk-gate-card").classList.toggle("hidden", riskAccepted);
+  const showRiskGate = !state.wiped && !riskAccepted;
+  byId("risk-gate-card").classList.toggle("hidden", !showRiskGate);
+  const riskChk = byId<HTMLInputElement>("chk-risk-accept");
+  const riskBtn = byId<HTMLButtonElement>("btn-accept-risk");
+  riskChk.disabled = !showRiskGate;
+  if (!showRiskGate) {
+    riskChk.checked = false;
+  }
+  riskBtn.disabled = !showRiskGate || !riskChk.checked;
 
   byId("m-auth").textContent = state.authState;
   byId("m-wa-account").textContent = state.accountLabel ?? "Not linked";
@@ -175,24 +183,28 @@ function renderState(state: WhatsAppControlUiState): void {
   signInBtn.textContent =
     state.authState === "authenticated" ? "Re-authenticate Mnevie" : "Sign in to Mnevie";
 
+  const controlsUnavailable = state.wiped || state.takeoverDisplaced;
   const pauseBtn = byId<HTMLButtonElement>("btn-pause-resume");
-  pauseBtn.disabled = state.takeoverDisplaced;
+  pauseBtn.disabled = controlsUnavailable;
   pauseBtn.textContent = state.syncSettings.localCapturePaused ? "Resume Sync" : "Pause Sync";
 
-  byId<HTMLButtonElement>("btn-relink-overview").disabled = !riskAccepted || state.takeoverDisplaced;
-  byId<HTMLButtonElement>("btn-disconnect-ask").disabled = state.takeoverDisplaced;
+  byId<HTMLButtonElement>("btn-relink-overview").disabled = !riskAccepted || controlsUnavailable;
+  byId<HTMLButtonElement>("btn-disconnect-ask").disabled = controlsUnavailable;
 
   // Pairing & Catch-up
   byId<HTMLInputElement>("radio-sync-live").checked = state.syncSettings.mode === "live";
   byId<HTMLInputElement>("radio-sync-backfill").checked = state.syncSettings.mode === "backfill";
   byId<HTMLSelectElement>("select-backfill-days").value = String(state.syncSettings.backfillDays);
-  byId("pairing-gate-note").textContent = riskAccepted
-    ? "Risk disclosure accepted. Choose QR code or phone-number pairing below."
-    : "Accept the account-risk disclosure above before starting pairing.";
-  byId<HTMLButtonElement>("btn-start-qr").disabled = !riskAccepted || state.takeoverDisplaced;
-  byId<HTMLButtonElement>("btn-relink-pairing").disabled = !riskAccepted || state.takeoverDisplaced;
+  byId("pairing-gate-note").textContent = state.wiped
+    ? "Sign in to Mnevie on the Overview tab to initialize your session."
+    : riskAccepted
+      ? "Risk disclosure accepted. Choose QR code or phone-number pairing below."
+      : "Accept the account-risk disclosure above before starting pairing.";
+  byId<HTMLButtonElement>("btn-save-sync-settings").disabled = controlsUnavailable;
+  byId<HTMLButtonElement>("btn-start-qr").disabled = !riskAccepted || controlsUnavailable;
+  byId<HTMLButtonElement>("btn-relink-pairing").disabled = !riskAccepted || controlsUnavailable;
   byId<HTMLButtonElement>("btn-request-pairing-code").disabled =
-    !riskAccepted || state.takeoverDisplaced;
+    !riskAccepted || controlsUnavailable;
 
   const qrContainer = byId("qr-container");
   if (state.qrDataUrl) {
