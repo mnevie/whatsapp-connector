@@ -52,3 +52,63 @@ index ae34a8f315a0b9fd101472cc69e59624c6c63861..6f5019778f56f2f01b518495d0420ab1
          }
          Object.assign(creds, update);
      });
+diff --git a/lib/Utils/messages-media.js b/lib/Utils/messages-media.js
+index a3d2fa6bae6af021a4a50b4270584fed08623f34..a993b005c4bc8bc23c1ceef882734a9f2c7a50e1 100644
+--- a/lib/Utils/messages-media.js
++++ b/lib/Utils/messages-media.js
+@@ -5,7 +5,7 @@ import { once } from 'events';
+ import { createReadStream, createWriteStream, promises as fs, WriteStream } from 'fs';
+ import { tmpdir } from 'os';
+ import { join } from 'path';
+-import { Readable, Transform } from 'stream';
++import { pipeline, Readable, Transform } from 'stream';
+ import { URL } from 'url';
+ import { proto } from '../../WAProto/index.js';
+ import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP } from '../Defaults/index.js';
+@@ -298,7 +298,8 @@ export const getHttpStream = async (url, options = {}) => {
+     const response = await fetch(url.toString(), {
+         dispatcher: options.dispatcher,
+         method: 'GET',
+-        headers: options.headers
++        headers: options.headers,
++        signal: options.signal
+     });
+     if (!response.ok) {
+         throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } });
+@@ -512,7 +513,18 @@ export const downloadEncryptedContent = async (downloadUrl, { cipherKey, iv }, {
+             }
+         }
+     });
+-    return fetched.pipe(output, { end: true });
++    const noop = () => {};
++    fetched.on('error', noop);
++    output.once('close', () => {
++        if (!fetched.destroyed) {
++            fetched.destroy();
++        }
++    });
++    return pipeline(fetched, output, () => {
++        if (!fetched.destroyed) {
++            fetched.destroy();
++        }
++    });
+ };
+ export function extensionForMediaMessage(message) {
+     const getExtension = (mimetype) => mimetype.split(';')[0]?.split('/')[1];
+diff --git a/lib/Utils/messages.js b/lib/Utils/messages.js
+index 247b1f12d912923d4ad032e6572fc76cd958e51b..6cf23a59e6dcca87753fc3d967280e183bbb2cae 100644
+--- a/lib/Utils/messages.js
++++ b/lib/Utils/messages.js
+@@ -832,9 +832,10 @@ const REUPLOAD_REQUIRED_STATUS = [410, 404];
+  */
+ export const downloadMediaMessage = async (message, type, options, ctx) => {
+     const result = await downloadMsg().catch(async (error) => {
++        const status = typeof error?.status === 'number' ? error.status : error?.output?.statusCode;
+         if (ctx &&
+-            typeof error?.status === 'number' && // treat errors with status as HTTP failures requiring reupload
+-            REUPLOAD_REQUIRED_STATUS.includes(error.status)) {
++            typeof status === 'number' && // treat errors with status as HTTP failures requiring reupload
++            REUPLOAD_REQUIRED_STATUS.includes(status)) {
+             ctx.logger.info({ key: message.key }, 'sending reupload media request...');
+             // request reupload
+             message = await ctx.reuploadRequest(message);

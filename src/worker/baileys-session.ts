@@ -126,8 +126,10 @@ function mapMediaDownloadError(err: unknown): Error & { code: string } {
     }
   }
   const statusCode =
-    (err as { output?: { statusCode?: unknown }; status?: unknown })?.output?.statusCode ??
-    (err as { status?: unknown })?.status;
+    (err as { output?: { statusCode?: unknown }; status?: unknown; statusCode?: unknown })?.output
+      ?.statusCode ??
+    (err as { status?: unknown })?.status ??
+    (err as { statusCode?: unknown })?.statusCode;
   if (statusCode === 404 || statusCode === 410) {
     return createSanitizedMediaError(
       "wa_media_not_found",
@@ -538,6 +540,8 @@ export class BaileysPassiveSession {
     }
     const timeoutMs = options.timeoutMs ?? 30_000;
 
+    const abortController = new AbortController();
+    const noopErrorHandler = (): void => {};
     let timedOut = false;
     let tooLarge = false;
     let activeStream: Readable | null = null;
@@ -546,11 +550,13 @@ export class BaileysPassiveSession {
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
+        abortController.abort();
         const timeoutErr = createSanitizedMediaError(
           "wa_media_download_timeout",
           "WhatsApp media download timed out.",
         );
         if (activeStream && !activeStream.destroyed) {
+          activeStream.on("error", noopErrorHandler);
           activeStream.destroy(timeoutErr);
         }
         reject(timeoutErr);
@@ -559,19 +565,31 @@ export class BaileysPassiveSession {
     // Prevent unhandled rejection if download settles cleanly right as timer triggers.
     timeoutPromise.catch(() => {});
 
+    const downloadPromise = this.downloadMediaImpl(
+      message,
+      "stream",
+      { options: { signal: abortController.signal } },
+      {
+        reuploadRequest: (msg) => socket.updateMediaMessage(msg),
+        logger: createSilentBaileysLogger(),
+      },
+    );
+    // If downloadMediaImpl settles after timeout/overflow, ensure the late stream is torn down safely.
+    void downloadPromise.then(
+      (lateStream) => {
+        if (timedOut || tooLarge) {
+          lateStream.on("error", noopErrorHandler);
+          if (!lateStream.destroyed) {
+            lateStream.destroy();
+          }
+        }
+      },
+      () => {},
+    );
+
     const runDownload = async (): Promise<Uint8Array> => {
-      const stream = await Promise.race([
-        this.downloadMediaImpl(
-          message,
-          "stream",
-          {},
-          {
-            reuploadRequest: (msg) => socket.updateMediaMessage(msg),
-            logger: createSilentBaileysLogger(),
-          },
-        ),
-        timeoutPromise,
-      ]);
+      const stream = await Promise.race([downloadPromise, timeoutPromise]);
+      stream.on("error", noopErrorHandler);
 
       if (timedOut) {
         if (!stream.destroyed) {
@@ -603,7 +621,10 @@ export class BaileysPassiveSession {
         totalBytes += chunk.byteLength;
         if (totalBytes > maxBytes) {
           tooLarge = true;
-          stream.destroy();
+          abortController.abort();
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
           throw createSanitizedMediaError(
             "wa_media_payload_too_large",
             "WhatsApp media stream exceeded maxBytes limit.",
@@ -654,6 +675,12 @@ export class BaileysPassiveSession {
     } finally {
       if (timer) {
         clearTimeout(timer);
+      }
+      if (activeStream) {
+        const streamToClose: Readable = activeStream;
+        if (!streamToClose.destroyed) {
+          streamToClose.destroy();
+        }
       }
     }
   }
