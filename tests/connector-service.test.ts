@@ -885,4 +885,93 @@ describe("WhatsAppConnectorService full runtime integration", () => {
     await svc.stop();
     controller.dispose();
   });
+
+  it("surfaces non-restart connection close status codes in lastError and clears lastError on qr", async () => {
+    const baseDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-wa-err-"));
+    tempDirs.push(baseDir);
+    const server = new InMemoryIngestionMockServer({
+      now: () => new Date("2026-12-03T10:00:00.000Z"),
+    });
+    server.seedInstallation({
+      installationId: "inst_wa_err_1",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    const bearer = ["test", "wa", "err", "tok01"].join("_");
+    server.seedToken({
+      token: bearer,
+      installationId: "inst_wa_err_1",
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const ev = new EventEmitter();
+    const { port, transport } = createPortPair();
+    const controller = createBaileysWorkerController(port, {
+      resolveVersion: async () => [2, 3000, 1057137051],
+      socketFactory: () =>
+        ({
+          ev,
+          user: { id: "15550001111:1@s.whatsapp.net", name: "Pat" },
+          sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+          resyncAppState: vi.fn().mockResolvedValue(undefined),
+          requestPairingCode: vi.fn().mockResolvedValue("ABCD-1234"),
+          end: vi.fn(),
+          logout: vi.fn().mockResolvedValue(undefined),
+        }) as unknown as WASocket,
+    });
+
+    const svc = await startWhatsAppConnectorService({
+      baseUrl: "https://ingest.mnevie.test/v1",
+      personalToken: bearer,
+      adapters: createTestAdapters(baseDir),
+      fetchImpl: (input, init) => server.handleRequest(new Request(input, init)),
+      policyPollIntervalMs: 60_000,
+      drainIntervalMs: 60_000,
+      heartbeatIntervalMs: 60_000,
+      commandPollIntervalMs: 60_000,
+      createWorkerTransport: () => transport,
+    });
+    activeCleanups.push(async () => {
+      await svc.stop();
+      controller.dispose();
+    });
+
+    await svc.acceptRiskDisclosure();
+    await svc.startBaileys({ pairingCodeMode: false });
+
+    ev.emit("connection.update", {
+      connection: "close",
+      lastDisconnect: {
+        error: Object.assign(new Error("Connection Failure"), { output: { statusCode: 405 } }),
+      },
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(svc.getUiState().lastError).toBe("wa_connection_closed_405");
+      },
+      { timeout: 5_000 },
+    );
+
+    ev.emit("connection.update", { qr: "2@recovered-qr" });
+    await vi.waitFor(
+      () => {
+        expect(svc.getUiState().pairingState).toBe("qr_ready");
+        expect(svc.getUiState().lastError).toBeNull();
+      },
+      { timeout: 5_000 },
+    );
+
+    await svc.stop();
+    controller.dispose();
+  });
 });

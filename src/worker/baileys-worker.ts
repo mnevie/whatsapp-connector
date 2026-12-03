@@ -12,6 +12,7 @@ import {
 import {
   BaileysPassiveSession,
   type DownloadMediaImpl,
+  type ResolveWaVersionImpl,
   type SocketFactory,
 } from "./baileys-session.js";
 import {
@@ -26,6 +27,8 @@ import {
 export interface BaileysWorkerControllerDeps {
   socketFactory?: SocketFactory;
   downloadMediaImpl?: DownloadMediaImpl;
+  resolveVersion?: ResolveWaVersionImpl;
+  pairingReadyTimeoutMs?: number;
   now?: () => number;
   rpcTimeoutMs?: number;
   pairingCodeMode?: boolean;
@@ -237,6 +240,8 @@ export function createBaileysWorkerController(
           loadAuth: createIpcAuthLoader(msg.credsJson),
           socketFactory: deps.socketFactory,
           downloadMediaImpl: deps.downloadMediaImpl,
+          resolveVersion: deps.resolveVersion,
+          pairingReadyTimeoutMs: deps.pairingReadyTimeoutMs,
           now: deps.now,
           pairingCodeMode: msg.pairingCodeMode ?? deps.pairingCodeMode,
           handlers: {
