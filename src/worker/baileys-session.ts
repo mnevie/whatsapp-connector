@@ -3,6 +3,8 @@ import type { Boom } from "@hapi/boom";
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   type AuthenticationState,
   type BaileysEventMap,
@@ -13,6 +15,7 @@ import makeWASocket, {
   type UserFacingSocketConfig,
   type WAMessage,
   type WASocket,
+  type WAVersion,
 } from "@whiskeysockets/baileys";
 import type { ILogger } from "@whiskeysockets/baileys/lib/Utils/logger.js";
 import type {
@@ -104,6 +107,33 @@ export interface BaileysSessionHandlers {
 
 export type SocketFactory = (config: UserFacingSocketConfig) => WASocket;
 
+export type ResolveWaVersionImpl = () => Promise<WAVersion | undefined>;
+
+export async function fetchLatestWhatsAppWebVersion(
+  timeoutMs = 8_000,
+): Promise<WAVersion | undefined> {
+  try {
+    const res = await withTimeout(
+      fetchLatestWaWebVersion({ signal: AbortSignal.timeout(timeoutMs) }),
+      timeoutMs,
+    );
+    if (res.isLatest && Array.isArray(res.version)) {
+      return res.version;
+    }
+  } catch {
+    // Fall through to Baileys GitHub version lookup.
+  }
+  try {
+    const res = await withTimeout(fetchLatestBaileysVersion(), timeoutMs);
+    if (res.isLatest && Array.isArray(res.version)) {
+      return res.version;
+    }
+  } catch {
+    // Fall back to Baileys' bundled default version.
+  }
+  return undefined;
+}
+
 export type DownloadMediaImpl = (
   message: WAMessage,
   type: "stream",
@@ -153,6 +183,8 @@ export interface BaileysPassiveSessionOptions {
   handlers: BaileysSessionHandlers;
   socketFactory?: SocketFactory;
   downloadMediaImpl?: DownloadMediaImpl;
+  resolveVersion?: ResolveWaVersionImpl;
+  pairingReadyTimeoutMs?: number;
   now?: () => number;
   newsletterTimeoutMs?: number;
   pairingCodeMode?: boolean;
@@ -163,6 +195,8 @@ export class BaileysPassiveSession {
   private readonly handlers: BaileysSessionHandlers;
   private readonly socketFactory: SocketFactory;
   private readonly downloadMediaImpl: DownloadMediaImpl;
+  private readonly resolveVersion?: ResolveWaVersionImpl;
+  private readonly pairingReadyTimeoutMs: number;
   private readonly now: () => number;
   private readonly newsletterTimeoutMs: number;
   private readonly pairingCodeMode: boolean;
@@ -176,6 +210,9 @@ export class BaileysPassiveSession {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffIndex = 0;
   private manuallyDisconnected = false;
+  private cachedVersion: WAVersion | null = null;
+  private pairingReady = false;
+  private pairingReadyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private state: "disconnected" | "pairing" | "connected" | "logged_out" = "disconnected";
 
   constructor(options: BaileysPassiveSessionOptions) {
@@ -185,6 +222,9 @@ export class BaileysPassiveSession {
     this.downloadMediaImpl =
       options.downloadMediaImpl ??
       ((message, type, mediaOpts, ctx) => downloadMediaMessage(message, type, mediaOpts, ctx));
+    this.resolveVersion =
+      options.resolveVersion ?? (options.socketFactory ? undefined : fetchLatestWhatsAppWebVersion);
+    this.pairingReadyTimeoutMs = options.pairingReadyTimeoutMs ?? 20_000;
     this.now = options.now ?? (() => Date.now());
     this.newsletterTimeoutMs = options.newsletterTimeoutMs ?? 10_000;
     this.pairingCodeMode = options.pairingCodeMode ?? false;
@@ -227,9 +267,21 @@ export class BaileysPassiveSession {
     }
     const { state: authState, saveCreds } = this.loadedAuth;
     this.authState = authState;
+    this.pairingReady = false;
+
+    if (!this.cachedVersion && this.resolveVersion) {
+      const resolved = await this.resolveVersion().catch(() => undefined);
+      if (this.manuallyDisconnected) {
+        return;
+      }
+      if (resolved) {
+        this.cachedVersion = resolved;
+      }
+    }
 
     const socket = this.socketFactory({
       auth: authState,
+      ...(this.cachedVersion ? { version: this.cachedVersion } : {}),
       logger: createSilentBaileysLogger(),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
@@ -336,6 +388,8 @@ export class BaileysPassiveSession {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      this.pairingReady = true;
+      this.resolvePairingReadyWaiters();
       if (this.pairingCodeMode && this.handlers.onPairingReady) {
         this.handlers.onPairingReady();
       } else {
@@ -361,9 +415,14 @@ export class BaileysPassiveSession {
     }
 
     if (connection === "close") {
+      this.pairingReady = false;
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       const restartRequired = statusCode === DisconnectReason.restartRequired;
+
+      if (statusCode === 405) {
+        this.cachedVersion = null;
+      }
 
       if (!this.manuallyDisconnected) {
         this.handlers.onClose?.({ loggedOut, restartRequired, statusCode });
@@ -371,6 +430,9 @@ export class BaileysPassiveSession {
 
       if (loggedOut) {
         this.state = "logged_out";
+        this.rejectPairingReadyWaiters(
+          new Error("WhatsApp session logged out before pairing completed."),
+        );
         return;
       }
 
@@ -400,8 +462,55 @@ export class BaileysPassiveSession {
     }, delayMs);
   }
 
+  private resolvePairingReadyWaiters(): void {
+    const waiters = this.pairingReadyWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter.resolve();
+    }
+  }
+
+  private rejectPairingReadyWaiters(err: Error): void {
+    const waiters = this.pairingReadyWaiters.splice(0);
+    for (const waiter of waiters) {
+      waiter.reject(err);
+    }
+  }
+
+  private waitForPairingReady(): Promise<void> {
+    if (this.pairingReady) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      const timer = setTimeout(() => {
+        const idx = this.pairingReadyWaiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.pairingReadyWaiters.splice(idx, 1);
+        }
+        reject(new Error(`Timed out waiting for WhatsApp pairing readiness (${this.pairingReadyTimeoutMs}ms)`));
+      }, this.pairingReadyTimeoutMs);
+      this.pairingReadyWaiters.push(waiter);
+    });
+  }
+
   async requestPairingCode(phoneNumber: string): Promise<string> {
     if (!this.socket || this.authState?.creds.registered) {
+      throw new Error("Pairing unavailable");
+    }
+    const hasLiveWs = Boolean((this.socket as unknown as { ws?: unknown }).ws);
+    if (hasLiveWs && !this.pairingReady) {
+      await this.waitForPairingReady();
+    }
+    if (!this.socket || this.manuallyDisconnected || this.authState?.creds.registered) {
       throw new Error("Pairing unavailable");
     }
     return await this.socket.requestPairingCode(phoneNumber);
@@ -416,6 +525,8 @@ export class BaileysPassiveSession {
 
   async disconnect(revoke = false): Promise<void> {
     this.manuallyDisconnected = true;
+    this.pairingReady = false;
+    this.rejectPairingReadyWaiters(new Error("Pairing cancelled: disconnected."));
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -434,6 +545,7 @@ export class BaileysPassiveSession {
       this.loadedAuth = null;
       this.authState = null;
       this.approval = null;
+      this.cachedVersion = null;
     }
   }
 

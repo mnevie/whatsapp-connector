@@ -866,6 +866,7 @@ export async function startWhatsAppConnectorService(
         onQr: (qr) => {
           pairingState = "qr_ready";
           pairingCode = null;
+          lastError = null;
           void QRCode.toDataURL(qr, { width: 240, margin: 1 })
             .then((url) => {
               qrDataUrl = url;
@@ -881,6 +882,7 @@ export async function startWhatsAppConnectorService(
           if (currentPairingCodeMode) {
             pairingState = "code_ready";
             qrDataUrl = null;
+            lastError = null;
             emitUiState();
           }
         },
@@ -888,6 +890,7 @@ export async function startWhatsAppConnectorService(
           qrDataUrl = null;
           pairingCode = null;
           pairingState = "paired";
+          lastError = null;
           emitUiState();
         },
         onConnection: async (conn) => {
@@ -897,6 +900,7 @@ export async function startWhatsAppConnectorService(
             pairingState = "paired";
             qrDataUrl = null;
             pairingCode = null;
+            lastError = null;
             const connectedAt = conn.connectedAtIso ? new Date(conn.connectedAtIso) : new Date(now());
             prefsStore?.markConnected(connectedAt.toISOString());
 
@@ -981,6 +985,9 @@ export async function startWhatsAppConnectorService(
 
           if (conn.state === "closed") {
             baileysConnected = false;
+            if (!conn.restartRequired && typeof conn.statusCode === "number") {
+              lastError = sanitizeErrorCode(`wa_connection_closed_${conn.statusCode}`);
+            }
             prefsStore?.markOfflineIfUnset(new Date(now()).toISOString());
             emitUiState();
           }
@@ -1504,6 +1511,7 @@ export async function startWhatsAppConnectorService(
     qrDataUrl = null;
     pairingCode = null;
     pairingState = "idle";
+    lastError = null;
     await bridge.waitUntilReady();
     const credsJson = signalStore.loadCredsJson();
     await bridge.start(credsJson, { pairingCodeMode: currentPairingCodeMode });

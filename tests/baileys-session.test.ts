@@ -608,4 +608,91 @@ describe("BaileysPassiveSession", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("resolves and caches WA Web version, invalidates cache on HTTP 405, and awaits pairing readiness before requestPairingCode", async () => {
+    vi.useFakeTimers();
+
+    const ev = new EventEmitter();
+    const requestPairingCode = vi.fn().mockResolvedValue("PAIR-5678");
+    const end = vi.fn();
+    const capturedVersions: unknown[] = [];
+
+    const resolveVersion = vi
+      .fn<() => Promise<[number, number, number] | undefined>>()
+      .mockResolvedValueOnce([2, 3000, 1057137051])
+      .mockResolvedValueOnce([2, 3000, 1057999999]);
+
+    const creds = initAuthCreds();
+    const session = new BaileysPassiveSession({
+      loadAuth: async () => ({
+        state: {
+          creds,
+          keys: { get: async () => ({}), set: async () => {} },
+        },
+        saveCreds: async () => {},
+      }),
+      resolveVersion,
+      pairingReadyTimeoutMs: 500,
+      socketFactory: (config) => {
+        capturedVersions.push(config.version);
+        return {
+          ev,
+          ws: { isOpen: true },
+          requestPairingCode,
+          end,
+          logout: vi.fn().mockResolvedValue(undefined),
+          sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+          resyncAppState: vi.fn().mockResolvedValue(undefined),
+        } as unknown as WASocket;
+      },
+      handlers: {},
+      pairingCodeMode: true,
+    });
+
+    await session.connect();
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+    expect(capturedVersions[0]).toEqual([2, 3000, 1057137051]);
+
+    // requestPairingCode must wait for qr/pairing-ready when ws is present.
+    let resolvedCode: string | null = null;
+    const pairingPromise = session.requestPairingCode("15550001111").then((code) => {
+      resolvedCode = code;
+      return code;
+    });
+    await Promise.resolve();
+    expect(requestPairingCode).not.toHaveBeenCalled();
+    expect(resolvedCode).toBeNull();
+
+    ev.emit("connection.update", { qr: "qr-handshake-ready" });
+    await expect(pairingPromise).resolves.toBe("PAIR-5678");
+    expect(requestPairingCode).toHaveBeenCalledWith("15550001111");
+
+    // 515 restartRequired keeps cached version.
+    ev.emit("connection.update", {
+      connection: "close",
+      lastDisconnect: { error: new Boom("restart", { statusCode: DisconnectReason.restartRequired }) },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+    expect(capturedVersions[1]).toEqual([2, 3000, 1057137051]);
+
+    // 405 invalidates cached version so next reconnect re-fetches.
+    ev.emit("connection.update", {
+      connection: "close",
+      lastDisconnect: { error: new Boom("Connection Failure", { statusCode: 405 }) },
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(resolveVersion).toHaveBeenCalledTimes(2);
+    expect(capturedVersions[2]).toEqual([2, 3000, 1057999999]);
+
+    // Timeout if qr never arrives after close reset pairingReady=false.
+    const timeoutPromise = session.requestPairingCode("15550002222");
+    const timeoutExpectation = expect(timeoutPromise).rejects.toThrow(
+      /Timed out waiting for WhatsApp pairing readiness/,
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    await timeoutExpectation;
+
+    await session.disconnect(false);
+  });
 });
