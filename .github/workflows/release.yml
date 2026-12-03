@@ -74,6 +74,26 @@ jobs:
           MNEVIE_RELEASE_PUBLISH: "0"
         run: pnpm run package:release
 
+      - name: Notarize and staple macOS DMG installers
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ runner.temp }}/AuthKey.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dmgs=(release/*.dmg)
+          test "${#dmgs[@]}" -gt 0 || { echo "No .dmg found in release/"; exit 1; }
+          for dmg in "${dmgs[@]}"; do
+            xcrun notarytool submit "$dmg" \
+              --key "$APPLE_API_KEY" \
+              --key-id "$APPLE_API_KEY_ID" \
+              --issuer "$APPLE_API_ISSUER" \
+              --wait
+            xcrun stapler staple "$dmg"
+          done
+
       - name: Verify code signature, Gatekeeper assessment & notarization staple
         shell: bash
         run: |
