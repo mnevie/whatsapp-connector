@@ -21,7 +21,7 @@
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "lint": "pnpm run lint:eslint && pnpm run check:boundaries",
     "test:boundaries": "node --test scripts/check-boundaries.test.mjs",
-    "test:unit": "vitest run tests",
+    "test:unit": "node -e \"require('electron')\" && vitest run tests",
     "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit",
     "package:smoke": "pnpm run build && electron-builder --dir --config electron-builder.smoke.yml",
     "package:release": "pnpm run build && node scripts/package-release.mjs",
@@ -47,6 +47,6 @@
     "eslint": "^9.15.0",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.15.0",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.12"
   }
 }
