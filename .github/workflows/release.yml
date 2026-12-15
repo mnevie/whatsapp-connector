@@ -1,9 +1,6 @@
 name: Release (macOS Signed & Notarized)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
