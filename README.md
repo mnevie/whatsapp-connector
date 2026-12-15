@@ -1,3 +1,5 @@
+> **DECOMMISSIONED & ARCHIVED:** `mnevie/whatsapp-connector` has been decommissioned and superseded by the unified Mnevie Desktop application ([`mnevie/messaging-connector`](https://github.com/mnevie/messaging-connector)).
+
 # Mnevie WhatsApp Connector
 
 Open-source Electron desktop app that runs a user's WhatsApp linked-device session locally on their own computer and sends policy-permitted events to the Mnevie Universal Ingestion API ([mnevie.com](https://mnevie.com)).
